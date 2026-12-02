@@ -1,0 +1,16 @@
+There are two things I don't like:
+
+First, I don't like the weird movements of the hand from many of these policies.
+Fingers bend back like they're double-jointed, etc.
+
+Second, I want the exploration policies to learn to lift up and manipulate the
+objects. I'm willing to use some supervision from a hand-crafted policy to get
+them to learn this, if that's necessary.
+
+Suggest to me fixes for these problems.  Don't implement anything yet.
+
+
+I like your joint limits, but I want lifting objects to still be possible.
+Can you first make some of the larger objects a little smaller, and include a
+couple different sizes for the objects.  Then can you improve the scripted lift
+policy to be more successful at lifting?

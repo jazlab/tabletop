@@ -1,0 +1,49 @@
+Work in virtual_tabletop/.
+
+I want you to explore unsupervised learning models for reward-free exploration
+that learns reasonable primitives/behaviors, using the virtual tabletop.
+
+I want these to use the model monkey skeleton.  Use only the right arm for now
+(not the left), and use joint control.
+
+First, do some research:  Look up recent papers on unsupervised exploration,
+particularly using skeletal models. Read them, check their references, and read
+those.  One that should definitely be on your reading list is this one:
+KINESIS: Motion Imitation for Human Musculoskeletal Locomotion
+Merkourios Simos, Alberto Chiappa, Alexander Mathis
+
+After you've read a bunch of papers, I want you to re-read this whole prompt,
+then write yourself a detailed plan for what to do. Then implement and execute
+the plan.
+
+Here's what I want:
+
+First, make a suitable environment.  I want it to be similar to the one you used
+for PPO training, except (i) remove the left arm, and (ii) change the obejcts.
+I want each trial to have either one fixed object (held in space) or one unfixed
+object restin on a fixed platform (all within reach of the arm). The object
+should be a block of some shape.  Vary the shape a lot (include rectangular
+blocks, prisms, polyhedra, etc.).  Vary the size and color too, as well as
+position and pose. Each trial should last a few seconds, then re-spawn.
+
+Second, make a plan to implement and train several unsupervised exploration
+algoriths, based on your reading.  Make sure that they learn from state, not
+vision.  Make sure at least some of them include proprioceptive and tactile
+inputs.  I want them to, without reward, learn to grab and manipulate the
+object.  If you need to do some supervision/reward/curriculum for some of the
+models, feel free (as long as you also try purely unsupervised learning for some
+of them).
+
+Do all this on this laptop.  Use at most 10 cores at any point in time.
+
+I'll give you 8 hours to do all this.  Be creative and exploratory.
+You have a lot of time.  You can
+try many different approaches.  Depending on the results, you can go back and
+modify them or try other approaches.
+
+Be organized with the code.  Do this in all on one big directory in
+virtual_tabletop.
+
+After you're done, write a comprehensize multi-pdf report in a report/
+sub-directory, showing all your methodology and results.  Also be sure to make
+videos of trained model behavior.
