@@ -8,13 +8,16 @@ from unittest.mock import Mock
 
 import pytest
 from std_srvs.srv import Trigger
+from tabletop_interfaces.srv import EyelinkSessionRecording
 from tabletop_rig.nodes import eyelink
 
 
 def finalizing_node(tmp_path):
+    tmp_path = tmp_path / "session_test"
+    tmp_path.mkdir()
     calls = []
     node = SimpleNamespace(
-        _retrieval_lock=threading.Lock(),
+        _retrieval_lock=threading.RLock(),
         _retrieving=True,
         _last_finalization_error=None,
         _active_session_dir=str(tmp_path),
@@ -55,9 +58,7 @@ def finalizing_node(tmp_path):
 
 def test_stop_acknowledges_drain_edf_report_without_waiting_for_csv(tmp_path):
     node, calls = finalizing_node(tmp_path)
-    response = eyelink.Eyelink.stop_recording_callback(
-        node, None, Trigger.Response()
-    )
+    response = request_session(node, start=False)
     assert response.success
     assert "CSV is separate" in response.message
     assert calls == [
@@ -67,7 +68,7 @@ def test_stop_acknowledges_drain_edf_report_without_waiting_for_csv(tmp_path):
         "csv_queued_after_report",
     ]
     # An acknowledged stop is idempotent, not a duplicate EDF/CSV job.
-    assert node.stop_retrieval(force=True)
+    assert request_session(node, start=False).success
     assert len(calls) == 4
 
 
@@ -83,9 +84,7 @@ def test_critical_failure_returns_false_and_does_not_queue_csv(
         node._close_data_file = failure
     else:
         node._write_retrieval_report = Mock(return_value=False)
-    response = eyelink.Eyelink.stop_recording_callback(
-        node, None, Trigger.Response()
-    )
+    response = request_session(node, start=False)
     assert not response.success
     node._queue_csv_conversion.assert_not_called()
     if phase == "drain":
@@ -102,13 +101,31 @@ def test_critical_failure_returns_false_and_does_not_queue_csv(
 def test_conversion_queue_failure_does_not_invalidate_saved_capture(tmp_path):
     node, _ = finalizing_node(tmp_path)
     node._queue_csv_conversion.side_effect = RuntimeError("worker unavailable")
-    response = eyelink.Eyelink.stop_recording_callback(
-        node, None, Trigger.Response()
-    )
+    response = request_session(node, start=False)
     assert response.success
-    assert json.loads((tmp_path / "eyelink_integrity.json").read_text())[
+    assert json.loads((tmp_path / "session_test/eyelink_integrity.json").read_text())[
         "edf_saved"
     ]
+
+
+def request_session(node, *, start, name="session_test"):
+    return eyelink.Eyelink.session_recording_callback(
+        node,
+        EyelinkSessionRecording.Request(session_name=name, start=start),
+        EyelinkSessionRecording.Response(),
+    )
+
+
+def test_wrong_session_and_legacy_stop_cannot_close_active_edf(tmp_path):
+    node, calls = finalizing_node(tmp_path)
+    for start in (True, False):
+        result = request_session(node, start=start, name="session_other")
+        assert not result.success
+        assert "another session" in result.message
+    assert not eyelink.Eyelink.stop_recording_callback(
+        node, None, Trigger.Response()
+    ).success
+    assert calls == []
 
 
 @pytest.mark.parametrize(

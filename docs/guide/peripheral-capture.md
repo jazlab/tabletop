@@ -114,6 +114,12 @@ a maximum publication latency of 10 ms; a final partial batch is flushed when
 recording stops. The fixed-length `EyelinkArray` definition remains available
 for compatibility with older bags.
 
+For a bag that includes EyeLink, the recorder starts one named capture after
+its EyeLink subscription is discovered. The recorded-task preflight must see
+live batches before the task starts. Subscriber changes do not start or stop
+the EDF. Standalone live gaze and pursuit monitoring can still stream without
+opening a tracker file.
+
 At the end of retrieval, inspect the summary log:
 
 ```text

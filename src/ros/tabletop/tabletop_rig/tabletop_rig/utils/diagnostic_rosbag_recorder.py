@@ -31,14 +31,27 @@ from ros2bag.api import (
 from ros2cli.node import NODE_NAME_PREFIX
 from rosbag2_py import Recorder, RecordOptions, StorageOptions
 from sensor_msgs.msg import JointState
-from std_srvs.srv import Trigger
 from tabletop_interfaces.msg import EyelinkBatch
+from tabletop_interfaces.srv import EyelinkSessionRecording
 
 from tabletop_rig.utils.flir_preflight import (
     write_flir_preflight_report,
 )
 from tabletop_rig.utils.session_integrity import generate_session_report
 from tabletop_rig.utils.recording_storage import recorder_qos_profiles, validate_recording_environment
+
+_EYELINK_TOPIC = "/eyelink/sample_array"
+
+
+def _records_eyelink(args: argparse.Namespace) -> bool:
+    return args.all_topics or _EYELINK_TOPIC in args.topics
+
+
+def _recorder_has_topic(node, topic: str) -> bool:
+    return any(
+        "rosbag2_recorder" in endpoint.node_name
+        for endpoint in node.get_subscriptions_info_by_topic(topic)
+    )
 
 
 def _parse_args() -> argparse.Namespace:
@@ -152,12 +165,9 @@ def _wait_for_robot_recording(
         )
         if args.all_topics or topic in args.topics
     }
-    if os.environ.get("TABLETOP_RECORDING_BACKEND", "local") == "nas" and (
-        args.all_topics or "/eyelink/sample_array" in args.topics
-    ):
-        # An advertised EyeLink publisher alone is insufficient: a container
-        # with an old /bags bind can fail only when retrieval starts.
-        required["/eyelink/sample_array"] = EyelinkBatch
+    if _records_eyelink(args):
+        # Verify actual samples after the recorder has started the capture.
+        required[_EYELINK_TOPIC] = EyelinkBatch
     if not required:
         return {"status": "PASS", "sample_counts": {}, "recorder_topics": []}
     context = Context()
@@ -184,10 +194,7 @@ def _wait_for_robot_recording(
             recorder_topics = {
                 topic
                 for topic in required
-                if any(
-                    "rosbag2_recorder" in endpoint.node_name
-                    for endpoint in node.get_subscriptions_info_by_topic(topic)
-                )
+                if _recorder_has_topic(node, topic)
             }
             if recorder_topics == set(required) and all(
                 count >= 3 for count in counts.values()
@@ -296,41 +303,49 @@ def _run_flir_preflight_with_retries(
     return report
 
 
-def _finalize_eyelink(timeout_sec: float) -> bool:
-    """Ask EyeLink to drain samples and transfer EDF before rosbag closes."""
+def _request_eyelink_session(
+    session_name: str, *, start: bool, timeout_sec: float
+) -> None:
+    """Request named EyeLink capture, bounding discovery and service time."""
     deadline = time.monotonic() + timeout_sec
     context = Context()
     node = None
     executor = None
     try:
         rclpy.init(context=context)
-        node = rclpy.create_node("rosbag_eyelink_finalizer", context=context)
-        client = node.create_client(Trigger, "/eyelink/stop_recording")
-        discovery_timeout = min(10.0, max(timeout_sec, 0.0))
-        if not client.wait_for_service(timeout_sec=discovery_timeout):
-            print(
-                "EyeLink finalization service unavailable after "
-                f"{discovery_timeout:.1f}s; continuing bag shutdown",
-                flush=True,
-            )
-            return False
-        print("Finalizing EyeLink before closing rosbag...", flush=True)
-        future = client.call_async(Trigger.Request())
+        node = rclpy.create_node("rosbag_eyelink_session", context=context)
         executor = SingleThreadedExecutor(context=context)
         executor.add_node(node)
+        client = node.create_client(
+            EyelinkSessionRecording, "/eyelink/session_recording"
+        )
+        discovery_timeout = min(10.0, max(timeout_sec, 0.0))
+        if not client.wait_for_service(timeout_sec=discovery_timeout):
+            raise RuntimeError(
+                f"EyeLink session service unavailable after {discovery_timeout:.1f}s"
+            )
+        if start:
+            while not _recorder_has_topic(node, _EYELINK_TOPIC):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("EyeLink recorder subscription did not appear")
+                executor.spin_once(timeout_sec=min(0.05, remaining))
+        remaining_timeout = deadline - time.monotonic()
+        if remaining_timeout <= 0:
+            raise RuntimeError("EyeLink session request deadline expired")
+        future = client.call_async(
+            EyelinkSessionRecording.Request(session_name=session_name, start=start)
+        )
         remaining_timeout = max(0.0, deadline - time.monotonic())
         executor.spin_until_future_complete(
             future, timeout_sec=remaining_timeout
         )
         if not future.done() or future.result() is None:
-            print("EyeLink finalization timed out", flush=True)
-            return False
+            raise RuntimeError("EyeLink session request timed out")
         result = future.result()
+        if not result.success:
+            raise RuntimeError(result.message)
         print(result.message, flush=True)
-        return bool(result.success)
-    except Exception as exc:
-        print(f"EyeLink finalization failed: {exc}", flush=True)
-        return False
     finally:
         if executor is not None and node is not None:
             executor.remove_node(node)
@@ -431,57 +446,74 @@ def main() -> int:
     signal.signal(signal.SIGTERM, request_stop)
     spin_started = False
     record_started = False
+    eyelink_start_requested = False
+    session_name = os.path.basename(os.path.dirname(os.path.abspath(args.output)))
     try:
         recorder.start_spin()
         spin_started = True
+        # The recorder installs its own handlers; retain graceful shutdown
+        # even if Ctrl+C arrives while EyeLink is starting.
+        signal.signal(signal.SIGINT, request_stop)
+        signal.signal(signal.SIGTERM, request_stop)
 
         # The recorder participant now exists, but no data subscriptions have
         # been created yet. A short soak lets persistent hardware nodes become
         # visible before rosbag evaluates the explicit topic list.
-        if args.discovery_soak > 0:
-            time.sleep(args.discovery_soak)
+        if stop_requested.wait(max(0.0, args.discovery_soak)):
+            return 0
 
         recorder.record()
         record_started = True
-        if preflight_report is not None:
-            time.sleep(args.flir_recorder_warmup)
-            # Publish the task-start gate only after both joint-state streams
-            # are live and the recorder has created their subscriptions.
-            try:
+        try:
+            if _records_eyelink(args) and not stop_requested.is_set():
+                # Even if the start response is lost, attempt named cleanup
+                # before closing the bag; the request may have reached EyeLink.
+                eyelink_start_requested = True
+                _request_eyelink_session(session_name, start=True, timeout_sec=20.0)
+            if preflight_report is not None and not stop_requested.wait(
+                max(0.0, args.flir_recorder_warmup)
+            ):
+                # Do not release the task-start gate before live samples.
                 preflight_report["robot_recording_preflight"] = (
                     _wait_for_robot_recording(args)
                 )
-                print("Robot recording preflight PASS", flush=True)
-            except RuntimeError as exc:
+                if not stop_requested.is_set():
+                    print("Robot recording preflight PASS", flush=True)
+                    report_path = write_flir_preflight_report(
+                        os.path.dirname(args.output), preflight_report
+                    )
+                    print(
+                        f"FLIR preflight PASS; recorder warmup complete: {report_path}",
+                        flush=True,
+                    )
+        except Exception as exc:
+            if preflight_report is not None:
                 preflight_report["status"] = "FAIL"
                 preflight_report.setdefault("failures", []).append(str(exc))
                 write_flir_preflight_report(
                     os.path.dirname(args.output), preflight_report
                 )
-                raise
-            report_path = write_flir_preflight_report(
-                os.path.dirname(args.output), preflight_report
-            )
-            print(
-                f"FLIR preflight PASS; recorder warmup complete: {report_path}",
-                flush=True,
-            )
-        # start_spin() installs ROS signal handling; restore our explicit handlers.
-        signal.signal(signal.SIGINT, request_stop)
-        signal.signal(signal.SIGTERM, request_stop)
+            raise
         while not stop_requested.wait(0.1):
             pass
     except KeyboardInterrupt:
         pass
     finally:
         if record_started:
-            if not _finalize_eyelink(args.eyelink_finalize_timeout):
-                print(
-                    "WARNING: EyeLink capture finalization was not verified; "
-                    "closing bag after bounded wait. Check eyelink_integrity.json "
-                    "and preserve the tracker EDF before starting another session.",
-                    flush=True,
-                )
+            if eyelink_start_requested:
+                print("Finalizing EyeLink before closing rosbag...", flush=True)
+                try:
+                    _request_eyelink_session(
+                        session_name, start=False,
+                        timeout_sec=args.eyelink_finalize_timeout,
+                    )
+                except Exception as exc:
+                    print(
+                        f"WARNING: EyeLink capture finalization was not verified: {exc}. "
+                        "Closing bag after bounded wait. Check eyelink_integrity.json "
+                        "and preserve the tracker EDF before starting another session.",
+                        flush=True,
+                    )
             recorder.stop()
         if spin_started:
             recorder.stop_spin()

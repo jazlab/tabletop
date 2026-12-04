@@ -257,3 +257,73 @@ def test_robot_gate_requires_live_samples_and_recorder(
             Namespace(all_topics=False, topics=["/joint_states", "/dynamic_joint_states"]),
             timeout_sec=0.01,
         )
+
+
+@pytest.mark.parametrize("mode", ["success", "start_timeout", "preflight_error", "no_eye"])
+def test_recorder_owns_eye_capture_and_finalizes_before_closing(
+    monkeypatch, tmp_path, mode
+):
+    module = diagnostic_rosbag_recorder
+    monkeypatch.setenv("TABLETOP_RECORDING_BACKEND", "local")
+    session = tmp_path / "session_2026-12-03_22-21-21"
+    args = Namespace(
+        output=str(session / "bag"), flir_preflight=True,
+        dds_identity_preflight_only=False, discovery_soak=0.0,
+        flir_recorder_warmup=0.0, eyelink_finalize_timeout=90.0,
+        all_topics=False,
+        topics=["/joint_states"] if mode == "no_eye" else ["/eyelink/sample_array"],
+    )
+    events = []
+    handlers = {}
+
+    def event(label):
+        return lambda: events.append(label)
+
+    recorder = SimpleNamespace(
+        start_spin=event("spin_start"), record=event("bag_start"),
+        stop=event("bag_stop"), stop_spin=event("spin_stop"),
+    )
+    monkeypatch.setattr(module, "_parse_args", lambda: args)
+    monkeypatch.setattr(module, "_make_recorder", lambda _args: recorder)
+    monkeypatch.setattr(module, "validate_recording_environment", lambda _path: None)
+    monkeypatch.setattr(module, "_run_flir_preflight_with_retries", lambda _: {"status": "PASS"})
+    monkeypatch.setattr(module, "generate_session_report", lambda _path: None)
+    monkeypatch.setattr(module.signal, "signal", handlers.__setitem__)
+
+    def request(name, *, start, timeout_sec):
+        assert name == session.name
+        assert timeout_sec > 0
+        events.append("eye_start" if start else "eye_stop")
+        if start and mode == "start_timeout":
+            raise RuntimeError("start response timed out")
+
+    def probe(_args):
+        events.append("probe_live_samples")
+        if mode == "preflight_error":
+            raise RuntimeError("EyeLink produced no samples")
+        return {"status": "PASS"}
+
+    def write_gate(_path, report):
+        events.append(f"gate_{report['status']}")
+        if report["status"] == "PASS":
+            handlers[module.signal.SIGINT](None, None)
+        return "report.yaml"
+
+    monkeypatch.setattr(module, "_request_eyelink_session", request)
+    monkeypatch.setattr(module, "_wait_for_robot_recording", probe)
+    monkeypatch.setattr(module, "write_flir_preflight_report", write_gate)
+
+    if mode in ("start_timeout", "preflight_error"):
+        with pytest.raises(RuntimeError):
+            module.main()
+    else:
+        assert module.main() == 0
+    expected = ["spin_start", "bag_start"]
+    if mode != "no_eye":
+        expected.append("eye_start")
+    if mode != "start_timeout":
+        expected.append("probe_live_samples")
+    expected.append("gate_FAIL" if mode in ("start_timeout", "preflight_error") else "gate_PASS")
+    if mode != "no_eye":
+        expected.append("eye_stop")
+    assert events == expected + ["bag_stop", "spin_stop"]

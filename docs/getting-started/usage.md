@@ -228,8 +228,9 @@ the same task command again.
 
 
 Stop with one `Ctrl-C`. Robot control stops independently; the recorder then
-asks EyeLink to drain its final samples and finish the EDF/CSV transfer before
-closing the bag. Wait for `Recording stopped cleanly` before closing the
+asks EyeLink to drain its final samples and finish the EDF transfer before
+closing the bag. CSV conversion runs separately after closure.
+Wait for `Recording stopped cleanly` before closing the
 terminal. Per-topic DDS loss counts remain in the launch log, and the automatic
 summaries `eyelink_integrity.json` and `session_integrity.json` are saved in
 the session directory. The latter compares EyeLink source counts with the bag,

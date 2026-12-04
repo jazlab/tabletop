@@ -22,6 +22,9 @@ Topics published:
     ~/ttl_input: Passive EyeLink input-port status during idle and retrieval.
     /predicted_markers: Gaze estimation predictions (if model enabled).
 
+Services provided:
+    ~/session_recording: Start or finalize a recorder-owned EDF capture.
+
 Parameters:
     tracker_address: IP address of the Eyelink host PC.
     do_tracker_setup: Whether to run calibration on startup.
@@ -81,6 +84,7 @@ from std_srvs.srv import Trigger
 from tabletop_interfaces.action import EyelinkSmoothPursuit
 from tabletop_interfaces.msg import Eyelink as EyelinkMsg
 from tabletop_interfaces.msg import EyelinkBatch as EyelinkBatchMsg
+from tabletop_interfaces.srv import EyelinkSessionRecording
 
 from tabletop_py.gaze.preprocess import (
     EYELINK_DATA_COLS,
@@ -400,13 +404,14 @@ class Eyelink(BaseNode):
         self._goal_lock = threading.Lock()
         self._goal_ongoing = False
 
-        self._retrieval_lock = threading.Lock()
+        self._retrieval_lock = threading.RLock()
         self._retrieving = False
 
         self._subscribers_lock = threading.Lock()
         self._has_subscribers = False
 
         self._active_session_dir: str | None = None
+        self._finished_session_name: str | None = None
         self._last_retrieval_stats: EyelinkRetrievalStats | None = None
         self._last_finalization_error: str | None = None
         self._csv_worker: EyeLinkCSVWorker | None = None
@@ -511,9 +516,14 @@ class Eyelink(BaseNode):
             callback_group=ReentrantCallbackGroup(),
         )
 
-        # The recorder calls this before closing its DDS subscriptions. The
-        # response is not returned until buffered samples have been drained and
-        # the tracker-native EDF has been copied into the current session.
+        # The recorder opens and finalizes a named session independently of
+        # DDS matched events. Keep the legacy trigger for live-only uses.
+        self.session_recording_service = self.create_service(
+            EyelinkSessionRecording,
+            "~/session_recording",
+            self.session_recording_callback,
+            callback_group=MutuallyExclusiveCallbackGroup(),
+        )
         self.stop_recording_service = self.create_service(
             Trigger,
             "~/stop_recording",
@@ -578,7 +588,7 @@ class Eyelink(BaseNode):
     def session_bag_dir(self) -> str | None:
         return self.param("session_bag_dir")
 
-    def _validate_session_bag_dir(self) -> str:
+    def _validate_session_bag_dir(self, session_name: str) -> str:
         """Resolve and sanity-check the recorder-created session directory."""
         session_bag_dir = self.session_bag_dir
         if not session_bag_dir or not os.path.isdir(session_bag_dir):
@@ -587,9 +597,12 @@ class Eyelink(BaseNode):
             )
 
         resolved = os.path.realpath(session_bag_dir)
+        if os.path.basename(resolved) != session_name:
+            raise RuntimeError(
+                f"EyeLink session directory {resolved!r} does not match "
+                f"recorder session {session_name!r}"
+            )
         validate_recording_environment(resolved)
-        if self._active_session_dir == resolved:
-            return resolved
 
         try:
             link_age = time.time() - os.lstat(session_bag_dir).st_mtime
@@ -603,7 +616,6 @@ class Eyelink(BaseNode):
                 "The EyeLink container probably still has a stale bag mount; "
                 "recreate it with `docker compose up -d --force-recreate eyelink`."
             )
-        self._active_session_dir = resolved
         return resolved
 
     @property
@@ -722,28 +734,19 @@ class Eyelink(BaseNode):
         self.log("Opening data file")
         edf_file_name = "last.edf"
         self.tracker.openDataFile(edf_file_name)
-        try:
-            preamble_text = "RECORDED BY EyeLink ROS Node"
-            self.tracker.sendCommand(
-                f"add_file_preamble_text '{preamble_text}'"
-            )
+        self.tracker.sendCommand(
+            "add_file_preamble_text 'RECORDED BY EyeLink ROS Node'"
+        )
+        self._configure_sample_data(save=True)
 
-            self.tracker.setPupilSizeDiameter("YES")
-
-            for key in [
-                "file_sample_data",
-                "link_sample_data",
-                "file_event_filter",
-                "link_event_filter",
-                "file_event_data",
-                "link_event_data",
-            ]:
+    def _configure_sample_data(self, *, save: bool) -> None:
+        self.tracker.setPupilSizeDiameter("YES")
+        for field in ("sample_data", "event_filter", "event_data"):
+            for stream in ("file", "link") if save else ("link",):
+                key = f"{stream}_{field}"
                 value = self.param(key)
                 if value is not None:
                     self.tracker.sendCommand(f"{key} = {value}")
-        except:
-            self._close_data_file(save=False)
-            raise
 
     def _close_data_file(self, *, save: bool) -> str | None:
         """Close the EDF file and transfer to local machine.
@@ -904,12 +907,11 @@ class Eyelink(BaseNode):
             future.result()
             del self.sample_retrieval_future
 
-    def start_retrieval(self) -> None:
+    def start_retrieval(self, session_dir: str | None = None) -> None:
         """Start recording eye-gaze samples from the Eyelink tracker.
 
-        Opens the EDF data file, begins the sample retrieval loop,
-        and starts hardware recording. Initializes gaze estimation
-        timer if model is available.
+        Starts the sample loop, hardware retrieval and gaze estimation.
+        Only recorder-owned retrieval (session_dir set) opens an EDF.
 
         Raises:
             RuntimeError: If recording fails to start or eye availability
@@ -932,12 +934,12 @@ class Eyelink(BaseNode):
                     f"{self._last_finalization_error}"
                 )
 
-            # Data file must be opened before starting recording
-            if not self.simulate:
-                self._validate_session_bag_dir()
-                self._open_data_file()
             try:
                 if not self.simulate:
+                    if session_dir is not None:
+                        self._open_data_file()
+                    else:
+                        self._configure_sample_data(save=False)
                     # Clear stale data before recording; clearing afterward can
                     # discard valid samples from the new session.
                     self.tracker.resetData()
@@ -953,7 +955,9 @@ class Eyelink(BaseNode):
                         self.log("Starting recording")
                         self.tracker.setOfflineMode()
                         if (
-                            ret := self.tracker.startRecording(1, 0, 1, 0)
+                            ret := self.tracker.startRecording(
+                                int(session_dir is not None), 0, 1, 0
+                            )
                         ) != 0:
                             raise RuntimeError(
                                 f"Eyelink start recording failed with error code: {ret}"
@@ -984,13 +988,17 @@ class Eyelink(BaseNode):
                 # here to stay symmetric with stop_retrieval's cleanup.
                 if not self.simulate:
                     self.tracker.stopRecording()
-                    self._close_data_file(save=False)
+                    if session_dir is not None:
+                        self._close_data_file(save=False)
+                    else:
+                        self.tracker.setOfflineMode()
                 raise
 
             # Start gaze_estimation_timer
             if hasattr(self, "gaze_estimation_timer"):
                 self.gaze_estimation_timer.reset()
 
+            self._active_session_dir = session_dir
             self._retrieving = True
 
     def stop_retrieval(self, force: bool = False) -> bool:
@@ -1013,7 +1021,10 @@ class Eyelink(BaseNode):
                 )
                 return self._last_finalization_error is None
 
-            if not force and (self.goal_ongoing or self.has_subscribers):
+            session_dir = self._active_session_dir
+            if not force and (
+                session_dir is not None or self.goal_ongoing or self.has_subscribers
+            ):
                 self.log(
                     "Retrieval still needed, can't stop yet",
                     severity="WARN",
@@ -1032,9 +1043,10 @@ class Eyelink(BaseNode):
                 self._stop_sample_retrieval_loop()
             except Exception as exc:
                 self._last_finalization_error = f"Sample drain failed: {exc}"
-                self._write_retrieval_report(
-                    None, self._last_finalization_error
-                )
+                if session_dir is not None:
+                    self._write_retrieval_report(
+                        None, self._last_finalization_error
+                    )
                 self.log(self._last_finalization_error, severity="ERROR")
                 # Keep the retrieval state/future for a subsequent stop attempt;
                 # never start a second retrieval loop over an unconfirmed drain.
@@ -1050,24 +1062,32 @@ class Eyelink(BaseNode):
             else:
                 try:
                     self.tracker.stopRecording()
-                    edf_path = self._close_data_file(save=True)
-                    if edf_path is None:
-                        raise DataFileReceiveError(
-                            "EDF was not saved to a session directory"
-                        )
+                    if session_dir is not None:
+                        edf_path = self._close_data_file(save=True)
+                        if edf_path is None:
+                            raise DataFileReceiveError(
+                                "EDF was not saved to a session directory"
+                            )
+                    else:
+                        self.tracker.setOfflineMode()
                 except Exception as e:
                     report_error = f"{type(e).__name__}: {e}"
                     self.log(
                         f"Error processing datafile: {report_error}",
                         severity="ERROR",
                     )
-                if not self._write_retrieval_report(edf_path, report_error):
+                if session_dir is not None and not self._write_retrieval_report(
+                    edf_path, report_error
+                ):
                     report_error = (
                         report_error or "Could not persist EyeLink integrity report"
                     )
 
             self._retrieving = False
             self._last_finalization_error = report_error
+            if session_dir is not None and report_error is None:
+                self._finished_session_name = os.path.basename(session_dir)
+                self._active_session_dir = None
             if edf_path and report_error is None:
                 try:
                     self._queue_csv_conversion(edf_path)
@@ -1080,17 +1100,86 @@ class Eyelink(BaseNode):
                     )
             return report_error is None
 
+    def _start_session_recording(self, name: str) -> None:
+        if self._last_finalization_error is not None:
+            raise RuntimeError(
+                "Previous EyeLink capture was not finalized; preserve "
+                f"the tracker EDF: {self._last_finalization_error}"
+            )
+        if self._active_session_dir is not None:
+            return  # A repeated start for the same session is idempotent.
+        session_dir = (
+            name if self.simulate else self._validate_session_bag_dir(name)
+        )
+        if self._finished_session_name == name or (
+            not self.simulate
+            and os.path.exists(
+                os.path.join(session_dir, "eyelink_received", "last.edf")
+            )
+        ):
+            raise RuntimeError(f"EyeLink session {name} was already finalized")
+        if self._retrieving and not self.stop_retrieval(force=True):
+            raise RuntimeError(self._last_finalization_error)
+        self.start_retrieval(session_dir)
+
+    def session_recording_callback(
+        self,
+        request: EyelinkSessionRecording.Request,
+        response: EyelinkSessionRecording.Response,
+    ) -> EyelinkSessionRecording.Response:
+        """Start or finalize only the recorder-owned session named in the request."""
+        name = request.session_name
+        try:
+            if not name.startswith("session_") or os.path.basename(name) != name:
+                raise ValueError("Expected a recorder-created EyeLink session name")
+            with self._retrieval_lock:
+                active = self._active_session_dir
+                if active is not None and os.path.basename(active) != name:
+                    raise RuntimeError(
+                        f"EyeLink is owned by another session: {active}"
+                    )
+                if request.start:
+                    self._start_session_recording(name)
+                    response.success = True
+                    response.message = f"EyeLink recording started for {name}"
+                elif active is not None:
+                    response.success = self.stop_retrieval(force=True)
+                    if not response.success:
+                        response.message = (
+                            "EyeLink finalization failed: "
+                            f"{self._last_finalization_error}"
+                        )
+                    elif self.simulate:
+                        response.message = "Simulated EyeLink samples drained"
+                    else:
+                        response.message = (
+                            "EyeLink samples drained and EDF/integrity report saved; CSV is separate"
+                        )
+                elif self._finished_session_name == name:
+                    response.success = True
+                    response.message = f"EyeLink session {name} already finalized"
+                else:
+                    raise RuntimeError(f"No EyeLink recording for {name}")
+        except Exception as exc:
+            response.success = False
+            response.message = str(exc)
+            self.log(response.message, severity="ERROR")
+        return response
+
     def stop_recording_callback(
         self, _request: Trigger.Request, response: Trigger.Response
     ) -> Trigger.Response:
-        """Drain samples and transfer the EDF while rosbag is still active."""
+        """Legacy stop for standalone live retrieval only."""
         try:
-            response.success = self.stop_retrieval(force=True)
-            response.message = (
-                "EyeLink samples drained and EDF/integrity report saved; CSV is separate"
-                if response.success
-                else f"EyeLink finalization failed: {self._last_finalization_error}"
-            )
+            with self._retrieval_lock:
+                if self._active_session_dir is not None:
+                    raise RuntimeError("Use the named session service to finalize a recording")
+                response.success = self.stop_retrieval(force=True)
+                response.message = (
+                    "EyeLink live retrieval stopped"
+                    if response.success
+                    else f"EyeLink live retrieval stop failed: {self._last_finalization_error}"
+                )
         except Exception as exc:
             response.success = False
             response.message = f"EyeLink finalization failed: {exc}"
@@ -1182,15 +1271,16 @@ class Eyelink(BaseNode):
             + (mask == 2) * min_pos
         )
 
-        msg.left_x = masked_pos[0]
-        msg.left_y = masked_pos[1]
-        msg.left_pupil = np.random.choice(
-            [5000, MISSING_DATA], p=[p_normal + p_saccate, p_missing]
+        msg.left_x, msg.left_y, msg.right_x, msg.right_y = map(float, masked_pos)
+        msg.left_pupil = float(
+            np.random.choice(
+                [5000, MISSING_DATA], p=[p_normal + p_saccate, p_missing]
+            )
         )
-        msg.right_x = masked_pos[2]
-        msg.right_y = masked_pos[3]
-        msg.right_pupil = np.random.choice(
-            [5000, MISSING_DATA], p=[p_normal + p_saccate, p_missing]
+        msg.right_pupil = float(
+            np.random.choice(
+                [5000, MISSING_DATA], p=[p_normal + p_saccate, p_missing]
+            )
         )
         # Match the real rig's active-low sync input on parallel-port status
         # pin 12 (status bit 5): 127 idle, 95 asserted.
@@ -1605,22 +1695,34 @@ class Eyelink(BaseNode):
     def sample_publisher_matched_callback(self, info: QoSPublisherMatchedInfo):
         """Handle sample publisher subscription changes.
 
-        Automatically starts sample retrieval when subscribers appear
-        and stops when the last subscriber disconnects.
+        Subscribers can start live-only retrieval; subscriber counts do not
+        start or stop a named recording.
 
         Args:
             info: QoS event containing subscriber count.
         """
-        if info.current_count != 0:
-            self.log(f"Sample publisher has {info.current_count} subscribers")
-            with self._subscribers_lock:
-                self._has_subscribers = True
-            self.start_retrieval()
-        else:
-            self.log("Sample publisher has no subscribers")
-            with self._subscribers_lock:
-                self._has_subscribers = False
-            self.stop_retrieval()
+        with self._subscribers_lock:
+            self._has_subscribers = info.current_count != 0
+        with self._retrieval_lock:
+            if (
+                self._active_session_dir is not None
+                or self._last_finalization_error is not None
+            ):
+                return
+            if self.has_subscribers:
+                endpoints = self.get_subscriptions_info_by_topic(
+                    self.sample_publisher.topic_name
+                )
+                # The recorder owns its own start. Do not start standalone
+                # streaming into a bag that is starting up or closing.
+                if endpoints and not any(
+                    "rosbag2_recorder" in endpoint.node_name
+                    or endpoint.node_name == "robot_recording_preflight"
+                    for endpoint in endpoints
+                ):
+                    self.start_retrieval()
+            elif self._retrieving:
+                self.stop_retrieval()
 
     def smooth_pursuit_goal_callback(self, _: Any) -> GoalResponse:
         """Handle incoming smooth pursuit action goals.
