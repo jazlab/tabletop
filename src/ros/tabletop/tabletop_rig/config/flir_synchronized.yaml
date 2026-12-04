@@ -109,12 +109,9 @@ camera_params_common:
   # Chunk data — FrameID is a per-camera counter used to detect gaps; it is
   # not a global key for matching equal IDs across cameras. The shared time
   # estimator groups frames using callback host times. See the hardware guide
-  # for offline alignment caveats. Also enables reporting line status of other
-  # lines (in this case Line0, which is connected to the Teensy sync pulse pin)
-  # line0_selector: Line0
-  # line0_linemode: Input
-  # line1_selector: Line1
-  # line1_linemode: Input
+  # for offline alignment caveats.
+  # Line3 is the ~1 Hz jittered sync input on every camera. The line-status
+  # chunk samples it at exposure end; Line0 remains the separate 120 Hz trigger.
   line3_selector: Line3
   line3_linemode: Input
   chunk_mode_active: true

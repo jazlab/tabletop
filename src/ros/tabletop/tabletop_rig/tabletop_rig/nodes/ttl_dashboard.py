@@ -30,8 +30,17 @@ DATA_STALE_SECONDS = 0.5
 PULSE_STALE_SECONDS = 1.8
 UR_MATCH_WINDOW_SECONDS = 0.075
 UR_MATCHES_REQUIRED = 3
+# The session-health dashboard still uses one designated reference camera.
 FLIR_CAMERA = os.environ.get("TABLETOP_TTL_FLIR_CAMERA", "left_back_top_cam")
 FLIR_LINE = int(os.environ.get("TABLETOP_TTL_FLIR_LINE", "3"))
+FLIR_CAMERAS = (
+    "left_front_top_cam",
+    "left_back_top_cam",
+    "left_bottom_cam",
+    "right_front_top_cam",
+    "right_back_top_cam",
+    "right_bottom_cam",
+)
 EYELINK_MASK = int(os.environ.get("TABLETOP_TTL_EYELINK_MASK", "0x20"), 0)
 EYELINK_INPUT_LABEL = os.environ.get(
     "TABLETOP_TTL_EYELINK_LABEL", "Status pin 12 / bit 5"
@@ -86,20 +95,26 @@ BLUE = (229, 157, 90)
 GREY = (105, 98, 94)
 GRID = (79, 70, 66)
 
-CHANNELS = ("teensy", "eyelink", "robot_1", "flir", "optitrack")
+CHANNELS = ("teensy", "eyelink", "robot_1", *FLIR_CAMERAS, "optitrack")
 LABELS = {
     "teensy": "Teensy source",
     "eyelink": "EyeLink",
     "robot_1": "Robot 1 / left",
-    "flir": "FLIR sync camera",
     "optitrack": "OptiTrack marker",
+    "left_front_top_cam": "FLIR left front",
+    "left_back_top_cam": "FLIR left back",
+    "left_bottom_cam": "FLIR left bottom",
+    "right_front_top_cam": "FLIR right front",
+    "right_back_top_cam": "FLIR right back",
+    "right_bottom_cam": "FLIR right bottom",
 }
 COLORS = {
     "teensy": GREEN,
     "eyelink": (226, 157, 239),
     "robot_1": (229, 157, 90),
-    "flir": (143, 227, 102),
     "optitrack": (102, 215, 235),
+    **{name: (143, 227, 102) for name in FLIR_CAMERAS[:3]},
+    **{name: (245, 194, 123) for name in FLIR_CAMERAS[3:]},
 }
 
 
@@ -252,7 +267,8 @@ class TTLMonitorState:
         self.channels = {name: TTLChannel() for name in CHANNELS}
         self.channels["teensy"].detail = "Teensy pin 31"
         self.channels["eyelink"].detail = f"{EYELINK_INPUT_LABEL}, active-low"
-        self.channels["flir"].detail = f"{FLIR_CAMERA} Line{FLIR_LINE}"
+        for camera in FLIR_CAMERAS:
+            self.channels[camera].detail = f"Line{FLIR_LINE}"
         self.channels["optitrack"].detail = "Calibrating marker rest position"
         self.robot_inputs = {"robot_1": None}
         if configured_robot_inputs:
@@ -348,16 +364,13 @@ class TTLMonitorState:
                 f"{EYELINK_INPUT_LABEL} active-low - raw {raw_input}",
             )
 
-    def record_flir(self, line_status: int, now: float | None = None) -> None:
+    def record_flir(
+        self, camera: str, line_status: int, now: float | None = None
+    ) -> None:
         now = monotonic() if now is None else now
         active = bool(line_status & (1 << FLIR_LINE))
         with self.lock:
-            self._update_channel(
-                "flir",
-                active,
-                now,
-                f"{FLIR_CAMERA} Line{FLIR_LINE} - raw {line_status}",
-            )
+            self._update_channel(camera, active, now)
 
     def record_optitrack(
         self,
@@ -517,12 +530,6 @@ class TTLMonitorNode(Node):
                 qos,
             ),
             self.create_subscription(
-                ImageMetaData,
-                f"/cam_sync/{FLIR_CAMERA}/meta",
-                lambda msg: self.state.record_flir(int(msg.line_status)),
-                qos,
-            ),
-            self.create_subscription(
                 Markers,
                 "/markers",
                 lambda msg: self.state.record_optitrack(
@@ -538,7 +545,23 @@ class TTLMonitorNode(Node):
                 qos,
             ),
         ]
+        self._subscriptions.extend(
+            self.create_subscription(
+                ImageMetaData,
+                f"/cam_sync/{camera}/meta",
+                # rclpy treats a two-argument callback as (msg, message_info).
+                self._flir_callback(camera),
+                qos,
+            )
+            for camera in FLIR_CAMERAS
+        )
         self._graph_timer = self.create_timer(1.0, self._graph_tick)
+
+    def _flir_callback(self, camera: str):
+        def on_metadata(msg: ImageMetaData) -> None:
+            self.state.record_flir(camera, int(msg.line_status))
+
+        return on_metadata
 
     def _graph_tick(self) -> None:
         self.state.set_eyelink_online("eyelink" in set(self.get_node_names()))
@@ -591,6 +614,23 @@ def _channel_status(
     now: float,
 ) -> tuple[str, tuple[int, int, int]]:
     fresh = now - channel.received_at <= DATA_STALE_SECONDS
+    if name in FLIR_CAMERAS:
+        if not channel.initialized or not fresh:
+            return "NO METADATA", GREY
+        if channel.state and now - channel.edges[-1][0] > 0.3:
+            return "HELD HIGH", AMBER
+        if not channel.state and not (
+            channel.last_rise_at
+            and now - channel.last_rise_at <= PULSE_STALE_SECONDS
+        ):
+            reference = snapshot.channels["teensy"]
+            if not reference.initialized or now - reference.received_at > DATA_STALE_SECONDS:
+                return "NO REFERENCE", GREY
+            if not reference.state and (
+                not reference.last_rise_at
+                or now - reference.last_rise_at > PULSE_STALE_SECONDS
+            ):
+                return "SOURCE IDLE", MUTED
     if name == "eyelink" and not fresh:
         if snapshot.eyelink_online:
             return "WAITING FOR RECORDING", AMBER
@@ -713,45 +753,49 @@ def render_dashboard(
     )
 
     cards = [
-        (44, 140, 470, 390),
-        (496, 140, 922, 390),
-        (948, 140, 1374, 390),
-        (1400, 140, 1856, 390),
+        (44, 124, 620, 307),
+        (662, 124, 1238, 307),
+        (1280, 124, 1856, 307),
     ]
-    for name, rect in zip(("eyelink", "robot_1", "flir", "optitrack"), cards):
+    for name, rect in zip(("eyelink", "robot_1", "optitrack"), cards):
         _draw_card(canvas, name, snapshot.channels[name], snapshot, rect, now)
 
-    _text(canvas, "ALIGNED LIVE TRACE", (44, 445), 0.56, MUTED, 2)
-    _rounded_rect(canvas, 44, 470, 1856, 947, PANEL)
-    plot_left, plot_right = 270, 1640
-    for second in range(9):
-        x = plot_left + int(second / 8 * (plot_right - plot_left))
-        cv2.line(canvas, (x, 505), (x, 905), GRID, 1)
+    _text(canvas, "ALIGNED LIVE TRACE", (44, 349), 0.56, MUTED, 2)
+    _text(
+        canvas, f"FLIR: Line{FLIR_LINE}, sampled at exposure end",
+        (330, 349), 0.50, MUTED,
+    )
+    _rounded_rect(canvas, 44, 370, 1856, 947, PANEL)
+    plot_left, plot_right = 306, 1415
+    for heading, x in (("STATE", 1441), ("PULSES", 1652), ("LAST LAG", 1746)):
+        _text(canvas, heading, (x, 396), 0.38, MUTED)
+    seconds = int(TRACE_SECONDS)
+    for second in range(seconds + 1):
+        x = plot_left + int(second / seconds * (plot_right - plot_left))
+        cv2.line(canvas, (x, 407), (x, 908), GRID, 1)
         _text(
             canvas,
-            f"-{8 - second}s" if second < 8 else "now",
+            f"-{seconds - second}s" if second < seconds else "now",
             (x - 18, 928),
             0.40,
             MUTED,
         )
 
     for index, name in enumerate(CHANNELS):
-        y = 525 + index * 78
+        y = 435 + index * 51
+        channel = snapshot.channels[name]
         color = COLORS[name]
         _text(canvas, LABELS[name], (72, y + 5), 0.54, color, 2)
-        _draw_trace(
-            canvas,
-            snapshot.channels[name],
-            color,
-            plot_left,
-            plot_right,
-            y,
-            now,
-        )
+        # Don't draw a stale camera's last value as if it were still live.
+        if name not in FLIR_CAMERAS or now - channel.received_at <= DATA_STALE_SECONDS:
+            _draw_trace(canvas, channel, color, plot_left, plot_right, y, now)
         status, status_color = _channel_status(
-            name, snapshot.channels[name], snapshot, now
+            name, channel, snapshot, now
         )
-        _text(canvas, status, (1665, y + 5), 0.43, status_color, 1)
+        _text(canvas, status, (1441, y + 5), 0.43, status_color)
+        _text(canvas, str(channel.pulse_count), (1652, y + 5), 0.43, MUTED)
+        lag = "--" if channel.last_lag_ms is None else f"{channel.last_lag_ms:+.1f} ms"
+        _text(canvas, lag, (1746, y + 5), 0.43, MUTED)
 
     _text(
         canvas,

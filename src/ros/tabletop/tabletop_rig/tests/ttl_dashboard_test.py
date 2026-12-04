@@ -1,17 +1,24 @@
 """Regression tests for the passive workspace-5 TTL dashboard."""
 
 import threading
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import yaml
+from flir_camera_msgs.msg import ImageMetaData
 from tabletop_interfaces.msg import Eyelink
 from tabletop_rig.nodes.eyelink import Eyelink as EyelinkNode
 from tabletop_rig.nodes.ttl_dashboard import (
+    FLIR_CAMERA,
+    FLIR_CAMERAS,
     HEIGHT,
     WIDTH,
     OptitrackTTLDetector,
+    TTLMonitorNode,
     TTLMonitorState,
+    _channel_status,
     render_dashboard,
 )
 
@@ -26,20 +33,86 @@ def test_flir_line3_and_eyelink_status_pin12_are_decoded_independently() -> (
     None
 ):
     state = TTLMonitorState()
-    state.record_flir(4, 0.9)
+    state.record_flir(FLIR_CAMERA, 4, 0.9)
     state.record_eyelink(127, 0.9)
     _pulse_reference(state, 1.0)
-    state.record_flir(12, 1.008)
-    state.record_flir(4, 1.108)
+    state.record_flir(FLIR_CAMERA, 12, 1.008)
+    state.record_flir(FLIR_CAMERA, 4, 1.108)
     state.record_eyelink(95, 1.003)
     state.record_eyelink(127, 1.103)
 
     snapshot = state.snapshot()
-    assert snapshot.channels["flir"].pulse_count == 1
-    assert snapshot.channels["flir"].last_lag_ms == pytest.approx(8.0)
+    assert snapshot.channels[FLIR_CAMERA].pulse_count == 1
+    assert snapshot.channels[FLIR_CAMERA].last_lag_ms == pytest.approx(8.0)
     assert snapshot.channels["eyelink"].pulse_count == 1
     assert snapshot.channels["eyelink"].last_lag_ms == pytest.approx(3.0)
     assert "Status pin 12 / bit 5" in snapshot.channels["eyelink"].detail
+
+
+def test_all_flir_cameras_have_line3_metadata_and_separate_exposure_trigger():
+    config_path = Path(__file__).resolve().parents[1] / "config/flir_synchronized.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    assert tuple(config["cameras"]) == FLIR_CAMERAS
+    for camera in FLIR_CAMERAS:
+        params = config["camera_params_common"] | config["camera_params"][camera]
+        assert params["line3_selector"] == "Line3"
+        assert params["line3_linemode"] == "Input"
+        assert params["chunk_mode_active"]
+        assert params["chunk_selector_line_status"] == "ExposureEndLineStatusAll"
+        assert params["chunk_enable_line_status"]
+        assert params["trigger_source"] == "Line0"
+
+
+def test_flir_subscriptions_keep_independent_state_for_all_six():
+    node = object.__new__(TTLMonitorNode)
+    node.create_subscription = MagicMock()
+    node.create_timer = MagicMock()
+    with patch("rclpy.node.Node.__init__", return_value=None):
+        node.__init__()
+
+    callbacks = {
+        call.args[1]: call.args[2]
+        for call in node.create_subscription.call_args_list
+        if call.args[0] is ImageMetaData
+    }
+    assert set(callbacks) == {f"/cam_sync/{name}/meta" for name in FLIR_CAMERAS}
+    state = node.state
+    _pulse_reference(state, 1.0)
+    for i, camera in enumerate(FLIR_CAMERAS):
+        callback = callbacks[f"/cam_sync/{camera}/meta"]
+        with patch(
+            "tabletop_rig.nodes.ttl_dashboard.monotonic",
+            side_effect=(0.9, 1.01 + i * 0.001, 1.11 + i * 0.001),
+        ):
+            for raw in (4, 12, 4):
+                callback(ImageMetaData(line_status=raw))
+
+    snapshot = state.snapshot()
+    for i, camera in enumerate(FLIR_CAMERAS):
+        assert snapshot.channels[camera].pulse_count == 1
+        assert snapshot.channels[camera].last_lag_ms == pytest.approx(10 + i)
+
+
+def test_flir_distinguishes_unwired_from_idle_source_and_missing_metadata():
+    state = TTLMonitorState()
+    camera = FLIR_CAMERAS[0]
+
+    def status(now):
+        snapshot = state.snapshot()
+        return _channel_status(camera, snapshot.channels[camera], snapshot, now)[0]
+
+    assert status(0.75) == "NO METADATA"
+    state.record_flir(camera, 4, 0.76)
+    assert status(0.8) == "NO REFERENCE"
+    state.record_teensy(False, 0.8)
+    assert status(0.8) == "SOURCE IDLE"
+    _pulse_reference(state, 1.0)
+    assert status(1.11) == "NO RECENT PULSE"
+    state.record_flir(camera, 12, 1.12)
+    assert status(1.2) == "HIGH"
+    state.record_flir(camera, 12, 1.5)
+    assert status(1.5) == "HELD HIGH"
+    assert status(2.1) == "NO METADATA"
 
 
 def test_robot_input_is_selected_only_after_three_correlated_edges() -> None:
@@ -140,11 +213,11 @@ def test_optitrack_pulse_is_counted_and_aligned_to_teensy() -> None:
 def test_render_has_full_size_for_live_and_missing_channels() -> None:
     state = TTLMonitorState({"robot_1": (0, True)})
     state.record_eyelink(127, 9.9)
-    state.record_flir(4, 9.9)
+    state.record_flir(FLIR_CAMERA, 4, 9.9)
     state.record_robot("robot_1", {0: False}, 9.9)
     _pulse_reference(state, 10.0)
     state.record_eyelink(95, 10.005)
-    state.record_flir(12, 10.008)
+    state.record_flir(FLIR_CAMERA, 12, 10.008)
     state.record_robot("robot_1", {0: True}, 10.004)
     image = render_dashboard(state.snapshot(), now=10.02)
     assert image.shape == (HEIGHT, WIDTH, 3)

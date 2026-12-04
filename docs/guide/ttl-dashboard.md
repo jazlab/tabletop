@@ -2,7 +2,7 @@
 
 The TableTop TTL Monitor is a passive timing dashboard on noVNC workspace 5.
 It compares the once-per-second synchronization pulse as observed independently
-by EyeLink, Robot 1, the designated FLIR sync camera, and OptiTrack. It never
+by EyeLink, Robot 1, all six FLIR cameras, and OptiTrack. It never
 commands a robot or changes an output.
 
 ## Physical source pins
@@ -31,15 +31,16 @@ The live hardware trace established these mappings:
 | --- | --- | --- |
 | EyeLink | `/eyelink/ttl_input` | DB25 status pin 12 / status bit 5, active-low (`127` idle, `95` asserted) |
 | Robot 1 / left | `/left_io_and_status_controller/io_states` | digital input 3, active-low |
-| FLIR | `/cam_sync/left_back_top_cam/meta` | Line3, bit 3 of `line_status` |
+| FLIR (six cameras) | `/cam_sync/<camera>/meta` | Line3, bit 3 of `line_status`, sampled at exposure end |
 | OptiTrack | `/markers` | displacement of the sync-solenoid marker |
 | Reference | `/teensy/sensor` | `sync_pulse_state` from Teensy pin 31 |
 
-Only `left_back_top_cam` showed the once-per-second Line3 transition. Its
-metadata changed between `4` and `12`, meaning bit 3 changed, and the edge
-followed the Teensy reference by roughly 8-25 ms in the software-observed
-probes. The other five cameras showed
-no Line3 transition, matching the rig's single-camera sync-input wiring.
+In the original single-camera wiring, `left_back_top_cam` reported Line3
+changes between metadata values `4` and `12`. All six cameras already have
+Line3 input and line-status metadata enabled in the shared camera config;
+tab 5 now reads each camera's own metadata topic. A hardware wiring check is
+still needed to see pulses on each camera. This dashboard reads no image data
+and does not change the separate 120 Hz Line0 exposure trigger.
 
 The EyeLink signal is connected to DB25 status pin 12 rather than a data pin.
 The status register presents that line as mask `0x20`; the installed interface
@@ -102,9 +103,8 @@ commands the solenoid, OptiTrack, or either robot.
 
 ## EyeLink remains passive
 
-The existing EyeLink gaze publisher starts tracker recording when a gaze
-subscriber appears. A permanently running dashboard must not subscribe to that
-stream directly. The EyeLink node instead publishes a small
+An EyeLink gaze subscriber can start standalone live retrieval. The dashboard
+instead reads the small
 `/eyelink/ttl_input` status topic. While idle, it polls EyeLink button 1 at 100 Hz
 after calling `flushKeybuttons(0)`. The zero argument enables current button
 state updates without filling pylink's eight-event queue. This does not start
@@ -125,12 +125,15 @@ from the Teensy reference edge. The lower eight-second trace aligns:
 1. Teensy source;
 2. EyeLink;
 3. Robot 1 / left;
-4. the FLIR sync camera;
+4. six separate FLIR Line3 traces, one per camera;
 5. the OptiTrack solenoid marker.
 
-Missing messages, missing recent pulses, and an undetected robot input have
-separate states. This is a software-observed timing monitor rather than an
-electrical oscilloscope; it confirms what each driver reports to ROS.
+Each row shows the current state, observed pulse count, and last observed lag
+from the Teensy reference. A camera can report metadata while seeing no pulse.
+If the reference is not pulsing, a low camera input says `SOURCE IDLE`, not a
+camera fault. Check the six camera rows while the workspace-4 ten-second pulse
+test or a recording is running. This is a software-observed timing monitor,
+not an electrical oscilloscope or a measurement of exposure skew.
 
 The service uses UDPv4 DDS because it consumes high-rate data from multiple
 hardware containers. To create or restart it:
