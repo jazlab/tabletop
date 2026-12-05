@@ -8,8 +8,10 @@ the capture-integrity report. An interrupted conversion can be retried via CLI.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -24,7 +26,9 @@ from pathlib import Path
 LOG = logging.getLogger(__name__)
 
 
-def write_status(edf: Path, status: str, error: str | None = None) -> None:
+def write_status(
+    edf: Path, status: str, error: str | None = None, coverage=None
+) -> None:
     path = edf.parent.parent / "eyelink_conversion.json"
     temporary = path.with_suffix(f".{os.getpid()}.tmp")
     temporary.write_text(
@@ -34,6 +38,7 @@ def write_status(edf: Path, status: str, error: str | None = None) -> None:
                 "edf_path": str(edf),
                 "csv_path": str(edf.with_suffix(".csv")),
                 "error": error,
+                "coverage": coverage,
                 "updated_epoch": time.time(),
             },
             indent=2,
@@ -43,13 +48,66 @@ def write_status(edf: Path, status: str, error: str | None = None) -> None:
     temporary.replace(path)
 
 
+def edf_coverage(decoded_csv: Path, source: dict) -> dict:
+    """Check decoded sample times, not gaze validity (an empty chair is valid)."""
+    first = last = None
+    rows = repeats = gaps = 0
+    period = source.get("expected_period_ms")
+    with decoded_csv.open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not reader.fieldnames or "tracker_time_ms" not in reader.fieldnames:
+            raise ValueError("Decoded EDF has no native tracker timestamps")
+        for row in reader:
+            stamp = float(row["tracker_time_ms"])
+            if not math.isfinite(stamp):
+                raise ValueError("Non-finite decoded EDF sample time")
+            if last is not None:
+                repeats += int(stamp <= last)
+                gaps += int(bool(period) and stamp - last > 1.5 * period)
+            else:
+                first = stamp
+            last = stamp
+            rows += 1
+    if not rows:
+        raise ValueError("EDF decoded but contains no samples")
+    start, end = (
+        source.get("first_tracker_time_ms"),
+        source.get("last_tracker_time_ms"),
+    )
+    comparable = start is not None and end is not None and bool(period)
+    covers = bool(
+        comparable
+        and first <= start
+        and last >= end
+        and rows >= source.get("samples", 0)
+    )
+    return {
+        "status": (
+            "unverified"
+            if not comparable
+            else "pass"
+            if covers and not repeats and not gaps
+            else "warning"
+        ),
+        "samples": rows,
+        "first_tracker_ms": first,
+        "last_tracker_ms": last,
+        "source_first_ms": start,
+        "source_last_ms": end,
+        "source_covered": covers,
+        "source_samples": source.get("samples"),
+        "nonincreasing_intervals": repeats,
+        "gap_intervals": gaps,
+    }
+
+
 def convert(edf: Path, converter=None) -> Path:
     """Publish CSV atomically; a failure never changes EDF or a prior CSV."""
     edf = edf.resolve(strict=True)
-    if edf.stat().st_size == 0:
-        raise ValueError(f"EDF is empty: {edf}")
     write_status(edf, "running")
     try:
+        if edf.stat().st_size == 0:
+            raise ValueError(f"EDF is empty: {edf}")
         if converter is None:
             from tabletop_py.gaze.edf import edf_to_csv
 
@@ -61,8 +119,15 @@ def convert(edf: Path, converter=None) -> Path:
             converter(str(edf), output_path=str(partial))
             if not partial.is_file() or partial.stat().st_size == 0:
                 raise RuntimeError("Converter produced no CSV data")
+            source_path = edf.parent.parent / "eyelink_integrity.json"
+            source = (
+                json.loads(source_path.read_text())
+                if source_path.exists()
+                else {}
+            )
+            coverage = edf_coverage(partial, source.get("stats") or {})
             partial.replace(edf.with_suffix(".csv"))
-        write_status(edf, "complete")
+        write_status(edf, "complete", coverage=coverage)
         return edf.with_suffix(".csv")
     except (Exception, KeyboardInterrupt) as exc:
         write_status(

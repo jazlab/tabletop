@@ -44,6 +44,7 @@ void print_usage(const char* argv0)
                "  BAG_DIR                 Directory containing the bag (its .mcap files and\n"
                "                          metadata.yaml).\n\n"
                "Common options:\n"
+               "  --check-schemas-only    Validate every selected MCAP channel and split; no writes.\n"
                "  -o, --output-dir DIR    Where to write outputs.\n"
                "                          Default: <parent of BAG_DIR>/unbag\n"
                "  --handlers H [H ...]    Handlers to enable (csv, image, video). Topics whose\n"
@@ -137,6 +138,10 @@ int main(int argc, char** argv)
     {
       print_usage(argv[0]);
       return 0;
+    }
+    else if (arg == "--check-schemas-only")
+    {
+      options.check_schemas_only = true;
     }
     else if (arg == "-o" || arg == "--output-dir")
     {

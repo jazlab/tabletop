@@ -467,14 +467,6 @@ class InvariantAffordanceTask(BaseObjectInteractionTask):
         # miss cannot silently remove a tilt category from the cycle.
         return queue[-1]
 
-    def _publish_phase(self, event_type: int, trial_spec: TrialSpec) -> None:
-        self.commander.publish_task_event(
-            event_type,
-            trial_number=trial_spec.trial_number,
-            group_name=trial_spec.group_name,
-            object_id=trial_spec.object_id,
-        )
-
     async def _plan_occluded_reposition(
         self,
         trial_spec: TrialSpec,
@@ -599,7 +591,7 @@ class InvariantAffordanceTask(BaseObjectInteractionTask):
             trial_spec, manipulator
         )
 
-        await self.commander.reveal_smartglass()
+        await self._command_reveal(trial_spec)
         self._publish_phase(TaskEvent.STIMULUS_REVEALED, trial_spec)
         await asyncio.sleep(self.stimulus_duration)
         await self.commander.occlude_smartglass()

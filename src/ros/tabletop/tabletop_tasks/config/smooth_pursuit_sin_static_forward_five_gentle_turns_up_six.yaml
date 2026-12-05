@@ -1,0 +1,22 @@
+# Five-inch-closer gentle-turn sinusoid and static grid, both raised 6 in.
+tasks:
+  - class: SmoothPursuitTask
+    kwargs:
+      motion_type: sin
+      motion_kwargs:
+        center_pose:
+          position: [0.9525, 0.473, 0.6824]
+          # About 20 degrees of fixed world yaw keeps the raised wrist path viable.
+          rpy: [1.5707, 1.5707, 0.35]
+        amplitudes: [0.1, 0.1, 0.1]
+        periods: [4.3, 6.2, 10.0]
+        num_revolutions: 10
+        num_segments: 800
+      robot_name: right_manipulator
+      num_repetitions: 1
+      object_id: smooth_pursuit_object
+      velocity_scaling_factor: 0.075
+      max_motion_generation_attempts: 40
+      corner_speed_fraction: 0.80
+      static_hold_seconds: 0.5
+      static_half_span_m: 0.07

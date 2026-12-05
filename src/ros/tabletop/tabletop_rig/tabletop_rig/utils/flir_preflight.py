@@ -10,9 +10,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 import rclpy
 import yaml
-from flir_camera_msgs.msg import ImageMetaData
+from flir_camera_msgs.msg import ArchiveFrame, ImageMetaData
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
@@ -22,7 +24,7 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from sensor_msgs.msg import CameraInfo, CompressedImage
+from sensor_msgs.msg import CameraInfo
 
 CAMERAS = (
     "left_front_top_cam",
@@ -57,6 +59,30 @@ def _camera_info_to_dict(message: CameraInfo) -> dict[str, Any]:
     }
 
 
+def usable_archive_sample(message: ArchiveFrame) -> bool:
+    """Positive sample of the wire payload; valid low TTL and frame ID 0 count."""
+    if not (
+        message.camera_frame_id_valid
+        and message.camera_time_valid
+        and message.line_status_valid
+    ):
+        return False
+    if message.format != "bgr8; jpeg compressed bgr8" or len(message.data) < 4:
+        return False
+    if (
+        bytes(message.data[:2]) != b"\xff\xd8"
+        or bytes(message.data[-2:]) != b"\xff\xd9"
+    ):
+        return False
+    try:
+        decoded = cv2.imdecode(
+            np.frombuffer(message.data, dtype=np.uint8), cv2.IMREAD_UNCHANGED
+        )
+    except cv2.error:
+        return False
+    return decoded is not None and decoded.ndim == 3 and decoded.shape[2] == 3
+
+
 def evaluate_preflight(
     images_seen: set[str],
     camera_info: dict[str, dict[str, Any]],
@@ -67,7 +93,9 @@ def evaluate_preflight(
     failures: list[str] = []
     for camera in CAMERAS:
         if camera not in images_seen:
-            failures.append(f"{camera}: no compressed image received")
+            failures.append(
+                f"{camera}: no decodable color archive frame with valid ID, time and TTL received"
+            )
         if camera not in camera_info:
             failures.append(f"{camera}: no CameraInfo received")
         rate = metadata_rates_hz.get(camera, 0.0)
@@ -113,20 +141,25 @@ class _FlirPreflightNode(Node):
             prefix = f"/cam_sync/{camera}"
             self._image_subscriptions.append(
                 self.create_subscription(
-                    CompressedImage,
-                    f"{prefix}/image_raw/compressed",
-                    lambda _message, name=camera: self.images_seen.add(name),
+                    ArchiveFrame,
+                    f"{prefix}/archive_frame",
+                    lambda message, name=camera: self._record_archive_sample(
+                        name, message
+                    ),
                     image_qos,
                 )
             )
-            self._meta_subscriptions.append(
-                self.create_subscription(
-                    ImageMetaData,
-                    f"{prefix}/meta",
-                    lambda message, name=camera: self._record_metadata(name, message),
-                    metadata_qos,
+            for stream in ("meta", "meta_unmatched"):
+                self._meta_subscriptions.append(
+                    self.create_subscription(
+                        ImageMetaData,
+                        f"{prefix}/{stream}",
+                        lambda message, name=camera: self._record_metadata(
+                            name, message
+                        ),
+                        metadata_qos,
+                    )
                 )
-            )
             self._info_subscriptions.append(
                 self.create_subscription(
                     CameraInfo,
@@ -138,14 +171,15 @@ class _FlirPreflightNode(Node):
                 )
             )
 
-    def _record_metadata(
-        self, camera: str, message: ImageMetaData
+    def _record_archive_sample(
+        self, camera: str, message: ArchiveFrame
     ) -> None:
+        if camera not in self.images_seen and usable_archive_sample(message):
+            self.images_seen.add(camera)
+
+    def _record_metadata(self, camera: str, message: ImageMetaData) -> None:
         self.metadata_counts[camera] += 1
-        stamp = message.header.stamp
-        self.metadata_stamps_ns[camera].append(
-            int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
-        )
+        self.metadata_stamps_ns[camera].append(int(message.camera_time))
 
     def release_large_and_redundant_subscriptions(self) -> None:
         """Stop consuming images and repeated calibration after first samples."""
@@ -228,8 +262,7 @@ def run_flir_preflight(
             "sample_window_sec": elapsed,
             "minimum_metadata_rate_hz": min_rate_hz,
             "metadata_rates_hz": {
-                camera: round(rate, 3)
-                for camera, rate in source_rates.items()
+                camera: round(rate, 3) for camera, rate in source_rates.items()
             },
             "metadata_receive_rates_hz": {
                 camera: round(rate, 3)

@@ -31,9 +31,22 @@ Given a *bag directory* (the directory that holds the `.mcap` files and
   lost and the files still sort chronologically. `--image-format` controls the
   output file format.
 
-* **Direct video mode** (`--handlers video`) decodes and demosaics camera frames directly into H.264 Matroska segments without millions of intermediate image files. Each segment has a sidecar with exact header and bag timestamps in nanoseconds. The video is a high-quality lossy proxy; the original MCAP remains the lossless scientific source.
+* **Direct video mode** (`--handlers video`) decodes and demosaics camera frames directly into H.264 Matroska segments without millions of intermediate image files. Each segment has a sidecar with exact header and bag timestamps in nanoseconds. The video is a lossy proxy; the original MCAP preserves the recorded messages, not necessarily lossless sensor pixels.
 
 ## Usage
+
+For normal session exports use **`tt-export SESSION`**: it reserves fresh
+output and scratch directories and performs offline relative exposure grouping
+for bundled FLIR streams. `unbag --check-schemas-only BAG_DIR` inspects
+embedded MCAP schemas across every split without creating outputs. Missing
+schemas, incompatible definitions/hashes and repeated split files (including
+links to the same inode) are rejected before handlers open files.
+`flir_camera_msgs/msg/ArchiveFrame` is decoded as video by default or with
+`--handlers video`; its JPEG is never flattened to CSV. The timestamp sidecar
+preserves camera frame ID, native time, host arrival, exposure-end line state,
+validity flags, brightness, exposure and gain. Existing ArchiveFrame video
+outputs cannot be resumed. Legacy Image/CompressedImage topics retain their
+handlers, without inferring pixel identity from duplicate header stamps.
 
 ```bash
 # Unbag everything into <parent of BAG_DIR>/unbag
@@ -74,7 +87,7 @@ is clear which handler each one affects; run-wide options have no prefix.
 | `--handlers H [H ...]` | Handlers to enable (`csv`, `image`, `video`). `video` and `image` are alternatives for image topics. Default: `csv image`. |
 | `--topics T [T ...]` | Only unbag these topics. Mutually exclusive with `--exclude-topics`. |
 | `--exclude-topics T ...` | Unbag all topics except these. Mutually exclusive with `--topics`. |
-| `--overwrite` | Delete previously unbagged output for the selected topics before writing. Without it, an interrupted run resumes. |
+| `--overwrite` | Delete previously unbagged output for the selected topics before writing. Without it legacy handlers may resume; bundled camera videos require fresh outputs. `tt-export` never passes this flag. |
 | `--jobs N` | Worker threads in the shared image-decoding pool (default: number of hardware threads). Each CSV topic additionally runs on its own consumer thread. |
 | `--opencv-threads N` | Threads OpenCV uses internally per image decode (default `1`). We already parallelize across images via `--jobs`, so `1` avoids oversubscribing cores; `0` lets OpenCV choose. Tune against `--jobs` for your machine. |
 | `--storage-id ID` | Storage plugin override. Default: inferred from `metadata.yaml`; if that file is missing the bag is reindexed first and the id read back from the rebuilt metadata, then falling back to the installed default plugin (`mcap` on a stock Jazzy install). |

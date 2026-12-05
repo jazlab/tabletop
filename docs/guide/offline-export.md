@@ -41,8 +41,8 @@ Default destinations and limits:
 
 | Item | Default |
 | --- | --- |
-| Final export | `SESSION_NAME/export/` |
-| Temporary CSV spools | `WORKSPACE/.cache/export-scratch/SESSION_NAME-PATH_HASH/` |
+| Final export | `SESSION_NAME/export/` on first run, a new `export-UUID/` on each retry |
+| Temporary CSV spools | a new `WORKSPACE/.cache/export-scratch/SESSION_NAME-PATH_HASH-UUID/` |
 | Initial scratch/output free-space reserve | 150 GB / 250 GB |
 | Video | H.264 NVENC, constant-quality setting 28, nominal 120 Hz |
 | Segments | 300 seconds, exact per-frame timestamp sidecars |
@@ -56,13 +56,20 @@ expected mounted CIFS share; a missing mount cannot silently fall back to local
 disk. `--nas-source //server/share` sets an explicit expected share.
 
 Completed CSV spools are deleted by the exporter. Failed or interrupted work
-can leave temporary files; keep them until resuming or inspecting the failure.
+can leave temporary files; keep them for inspecting the failure.
 The command never deletes the original MCAP/EDF. Original recordings remain
 the archival source; an export is not an independent backup.
 
 ## Unmatched images and video timing
 
-The launcher requires `--skip-unmatched-images` when nonempty
+New bags use a single `/cam_sync/<camera>/archive_frame` channel per camera.
+Each message contains its JPEG, native frame ID, hardware clock, exposure-end
+Line3 state and validity flags. A frame with an invalid live timestamp is still
+exported. The video sidecar carries these native fields, even for duplicate
+header stamps. Do not treat a bag receive time, video PTS or header stamp as
+the exposure time.
+
+For **legacy bags**, the launcher requires `--skip-unmatched-images` when nonempty
 `image_raw_unmatched` topics exist. This is an explicit omission of those image
 messages only: their metadata is still exported and their original frames remain
 in the MCAP. They are **not** automatically matched, inserted into videos, or
@@ -77,14 +84,53 @@ more than six nonempty video topics in GPU mode. Changing `--jobs` alone does
 not limit the number of persistent per-topic encoders.
 
 Videos are lossy viewing/pose-tracking proxies, not bit-exact camera archives.
-The nominal video frame rate does not replace actual exposure timing. Use each
-segment's nanosecond header/bag timestamp sidecar for alignment, including
-duplicate timestamps or acquisition gaps. Conversion preserves recorded timing;
-it cannot repair source synchronization or missing acquisition data. See the
+The nominal video frame rate does not replace actual exposure timing. For
+bundled recordings, use the native frame evidence and exposure groups below.
+Header/bag timestamps remain available in segment sidecars, including repeats;
+equal ROS timestamps do not prove simultaneous exposure. Conversion preserves
+recorded timing; it cannot repair missing acquisition data. See the
 [exporter README](https://github.com/jazlab/tabletop/blob/rig-reliability/src/ros/tabletop/tabletop_unbag/README.md)
 for low-level options and resume semantics.
 
-## Verification, logs, and resume
+## Offline exposure groups
+
+For bundled streams the launcher automatically writes `exposure_groups.csv`
+and `exposure_group_report.json`. Every exported frame has a row indexed by
+topic, segment and segment-frame index; only supported matches have a
+`(reference_run_row, reference_frame_id)` group key. Different cameras need
+not start with equal frame IDs. Relative group IDs are not absolute exposure
+times and the result is not a calibration of inter-camera exposure skew.
+Legacy pixel/metadata streams do not have an atomic identity link and receive
+no inferred group assignment. The original videos are never trimmed.
+
+The fitter checks continuity of camera IDs and adjacent native timestamps
+(within 10% of the nominal 120 Hz period); invalid metadata, gaps and clock
+resets break runs. It compares both polarities of multiple jittered pulses;
+a transition sampled at exposure end may appear on adjacent captures.
+At least six edges in the overlap must agree to within one frame, more than
+two thirds exactly, with nonperiodic like-polarity intervals. Competing
+offsets or repeated epochs are not accepted. Uniqueness is tested **before**
+the exact-agreement cut: even a perfectly constant delay across jittered edges
+leaves neighboring offsets feasible under one-frame sampling uncertainty.
+In this case the tool deliberately emits no match. No assignments are extrapolated
+past the supporting edges. The paired native elapsed times must agree within
+2.2 nominal periods (two oppositely shifted edge samples, allowing the 10%
+cadence tolerance) plus 1000 ppm drift; absolute camera clock origins are not
+compared. These are conservative rejection gates, not claims about measured
+hardware skew. No TTL, entirely periodic pulses, short runs or
+ambiguous offsets can legitimately yield no groups. Inspect the per-camera
+counts of gaps, duplicate/reversed IDs, invalid metadata and fitted edges;
+successful file conversion does not certify synchronization.
+
+## Verification, logs, and retry
+
+Before creating output, the native schema check opens the summary of each
+listed split and checks the selected channels' embedded definitions (including
+nested types) against the installed definitions. Recorded type hashes, when
+available, must match installed type support. A missing schema, mismatched
+field or repeated underlying split file is fatal; use a build matching the
+recorded schema, never rename a column to work around a mismatch. Comment
+edits alone do not invalidate a ROS message definition.
 
 The output contains `export_provenance.json`, timestamped logs and saved service
 state, and the worker's `export_manifest.json`. Before reporting success,
@@ -94,12 +140,11 @@ recorded separately. This is count validation, not a complete independent decode
 or CSV-content audit; retain the source and investigate any reported discrepancy.
 
 Keep the terminal open; progress is printed approximately once a minute.
-Ctrl-C stops the export container before restoring acquisition services. To
-resume, rerun the same command with the same output directory. The provenance
-must match, completed outputs use the worker's resume behavior, and no blanket
-overwrite is requested. A completed verified export is refused rather than
-silently redone. The workspace lock prevents two instances of this launcher
-from exporting concurrently.
+Ctrl-C stops the export container before restoring acquisition services.
+Rerun without `--output` for a fresh output path, or pass a **nonexistent**
+`--output` path. Neither old segments, manifests, partial files nor scratch
+spools are reused or overwritten. The workspace lock prevents concurrent
+launcher exports. The legacy Python `rosbag_to_csv` CLI is retired.
 
 ## Measured performance (November 2026)
 

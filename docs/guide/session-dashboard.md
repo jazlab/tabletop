@@ -14,10 +14,10 @@ latch also prevents a newly planned motion from starting after Stop. Real
 UR safety faults retain precedence, and other execution failures remain
 fatal. Ctrl-C uses this same immediate-stop ordering.
 
-The dashboard starts with the normal Compose stack. Click **7** in noVNC to
+The dashboard starts with the normal Compose stack. Click **6** in noVNC to
 open it. While a task is active it reports:
 
-- elapsed task time and successful presentation count;
+- elapsed task time and count of arrivals at the presentation pose (not necessarily successful reveals);
 - real object misses (an object that still could not be presented after its one
   immediate retry);
 - average ITI, measured from one arm beginning to leave the presentation pose
@@ -51,14 +51,16 @@ Remote dashboard access uses noVNC's authenticated TLS endpoint; see the
 
 `LIVE` means every required component for that row arrived in the preceding
 1.5 seconds. Robot rows require pose and wrench data; Robot 1 also requires its
-digital-I/O stream. FLIR status uses metadata rather than image subscriptions,
-which keeps the monitor lightweight while still proving that the camera driver
-is producing frames. EyeLink sample monitoring is enabled only between task
+digital-I/O stream. FLIR status requires both metadata and a recent nonzero
+sample of actual encoded JPEG byte length. This is publisher evidence, not a
+bag receipt, and the dashboard does not subscribe to images. EyeLink sample monitoring is enabled only between task
 start and task end, so this always-running dashboard does not itself start an
 EyeLink recording.
 
-Loss is the exact increase since task start in rosbag's DDS transport-loss
-counter for that row. The dashboard no longer estimates lost samples from its
+Loss is the increase since task start in the current recorder's **reported**
+DDS transport-loss counter for that row. The session ID in the recorder logger
+name distinguishes a new recorder from a prior session. A missing diagnostic
+message is not evidence that no data was lost. The dashboard does not estimate lost samples from its
 own subscription timestamps: this passive GUI intentionally uses lightweight
 best-effort subscriptions and may not process every high-rate message. Use the
 post-session integrity report for source-level frame and sample checks.
@@ -66,15 +68,12 @@ post-session integrity report for source-level frame and sample checks.
 ## TTL rows
 
 Teensy is the reference pulse source. The wired destinations are EyeLink,
-Robot 1 digital input 3, the left-back-top FLIR camera, and the bounded
-OptiTrack solenoid-marker detector. Robot 2 is intentionally unwired, and the
-other five FLIR rows show `N/A` because the sync input goes to only one camera.
-TTL health uses a rolling 60-second window. A wired destination remains
-`INTACT` as long as at least one Teensy reference pulse in that window has a
-matching destination edge within the stream's timing tolerance. It becomes
-`MISS` only after a full minute with no matched pulse; during the first minute
-without a match it shows `WAITING`. This prevents a momentary dashboard callback
-drop from falsely marking a physically present TTL as absent.
+Robot 1 digital input 3, Line3 on each of the six FLIRs, and the bounded
+OptiTrack solenoid-marker detector. Robot 2 is intentionally unwired.
+In a rolling minute, 20 distinct matched source pulses are required for
+`INTACT`; fewer are `WAITING` during warm-up, then `MISS`. The ratio shown
+is useful: 20/60 is evidence that pulses are arriving, not proof that none
+were missed or that exposures were simultaneous.
 
 ## Recording-drive capacity
 

@@ -120,6 +120,7 @@ class URInterface(BaseInterface):
             SetMode,
             f"{self._state_helper_ns}/set_mode",
             callback_group=ReentrantCallbackGroup(),
+            dispatch_guard=node.guard_robot_dispatch,
         )
 
         # Parameter query service clients (one per node namespace)
@@ -267,6 +268,7 @@ class URInterface(BaseInterface):
             srv_request=Trigger.Request(),
             srv_client=srv_client,
             timeout=timeout,
+            dispatch_guard=self.node.guard_robot_dispatch,
         )
         return cast(Trigger.Response, response)
 
@@ -291,6 +293,7 @@ class URInterface(BaseInterface):
         response = await self.node.service_call_async(
             srv_request=Load.Request(filename=filename),
             srv_client=srv_client,
+            dispatch_guard=self.node.guard_robot_dispatch,
         )
         return cast(Load.Response, response)
 
@@ -667,7 +670,7 @@ class URInterface(BaseInterface):
         self.log("URInterface successfully reset, ")
         await asyncio.sleep(post_reset_delay)
 
-    def stop_program(self) -> None:
+    def stop_program(self, *, force: bool = False) -> None:
         """Call the UR dashboard stop service asynchronously (thread-safe).
 
         Initiates a non-blocking stop request via the dashboard_client/stop
@@ -689,7 +692,9 @@ class URInterface(BaseInterface):
           ``self._stop_future`` (prevents redundant stops while the robot
           is already stopped and the operator is recovering).
         """
-        if self._stop_future is not None:
+        # A fatal session stop supersedes any stop from a recoverable laser
+        # break: a dashboard replay may already have been issued in between.
+        if not force and self._stop_future is not None:
             if not self._stop_future.done():
                 # A stop request is already in flight; do not flood the
                 # dashboard with duplicate requests.

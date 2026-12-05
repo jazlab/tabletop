@@ -9,6 +9,7 @@ from tabletop_py.gaze.pursuit_alignment import (
     main,
     motion_bounds,
     previous,
+    raster_motion_bounds,
     timeline,
 )
 
@@ -85,3 +86,20 @@ def test_cli_refuses_to_replace_a_previous_alignment(tmp_path):
     with pytest.raises(SystemExit):
         main([str(tmp_path), str(out)])
     assert out.read_bytes() == b"previous"
+
+
+def test_open_raster_uses_its_own_events_and_never_falls_back_on_partial_logs():
+    log = pd.DataFrame({
+        "stamp.sec": [5, 323, 326], "stamp.nanosec": [100, 200, 0],
+        "msg": ["RASTER_START", "RASTER_END", "STATIC_HOLD_START point=1"],
+    })
+    tcp = pd.DataFrame({"header.stamp.sec": [0, 326], "header.stamp.nanosec": [0, 0]})
+    hold = 326_000_000_000
+    assert raster_motion_bounds(log, tcp, 0, hold) == (5_000_000_100, 323_000_000_200)
+    assert raster_motion_bounds(log.iloc[2:], tcp, 0, hold) is None
+    with pytest.raises(ValueError, match="complete"):
+        raster_motion_bounds(log.iloc[:1], tcp, 0, hold)
+    with pytest.raises(ValueError, match="out of order"):
+        raster_motion_bounds(log, tcp, 0, 323_000_000_000)
+    with pytest.raises(ValueError, match="do not cover"):
+        raster_motion_bounds(log, tcp.iloc[:1], 0, hold)

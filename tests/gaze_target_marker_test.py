@@ -59,7 +59,11 @@ def _frames(*, target_separation=None, target_present=True):
 
 def test_target_follows_tool_across_slots_without_filling_missing_frames():
     markers, tcp, target = _frames()
-    result = select_target_marker(markers, tcp)
+    provenance = {}
+    result = select_target_marker(markers, tcp, provenance=provenance)
+    assert list(provenance["marker_slot"][:4]) == [1, 0, 1, 0]
+    assert np.all(provenance["marker_slot"][[200, 240]] == -1)
+    np.testing.assert_allclose(provenance["fitted_tool_offset_m"], [0.06, 0.10, 0.07])
     expected = target.copy()
     expected[[200, 240]] = np.nan
     np.testing.assert_allclose(result, expected)

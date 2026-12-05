@@ -4,12 +4,15 @@ import asyncio
 import functools
 import threading
 from concurrent.futures import Future
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import rclpy
 import tabletop_rig.interfaces.moveit.plan_and_execute as plan_module
 import tabletop_rig.nodes  # noqa: F401
+from rclpy.action import ActionClient
 from std_srvs.srv import Trigger
 from tabletop_rig.exceptions import (
     ExecutionInterruptedError,
@@ -22,21 +25,25 @@ from tabletop_rig.exceptions import (
 from tabletop_rig.interfaces.moveit.plan_and_execute import (
     PlanAndExecuteInterface,
 )
+from tabletop_rig.nodes.base import AIOActionClient
 from tabletop_rig.nodes.commander import (
     Commander,
     asyncio_runner,
     handle_interruptions,
 )
+from tabletop_rig.safety_stream import SafetyStreamDeadline
 from ur_dashboard_msgs.msg import SafetyMode
 
 
 def rig():
     commander = object.__new__(Commander)
     commander._rig_safety_fault_lock = threading.Lock()
+    commander._robot_dispatch_lock = threading.Lock()
     commander._rig_safety_fault = None
     commander._rig_safety_monitor_armed = True
     commander._rig_safety_loop = None
     commander._rig_safety_event = None
+    commander._sensor_deadline = SafetyStreamDeadline(0.1)
     commander._operator_stop_lock = threading.Lock()
     commander._operator_stop_future = Future()
     commander._execution_shutdown_requested = threading.Event()
@@ -63,6 +70,26 @@ def rig():
             log=MagicMock(),
         )
     return commander
+
+
+def test_stop_before_goal_acknowledgement_cancels_late_acceptance(monkeypatch):
+    client = object.__new__(AIOActionClient)
+    client._dispatch_guard = nullcontext
+    ack = rclpy.Future()
+    monkeypatch.setattr(ActionClient, "send_goal_async", lambda *a, **k: ack)
+    handle = MagicMock(accepted=True)
+
+    async def run():
+        goal = asyncio.create_task(client.send_goal_async(object()))
+        await asyncio.sleep(0)
+        goal.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await goal
+        ack.set_result(handle)
+        await asyncio.sleep(0)
+        handle.cancel_goal_async.assert_called_once_with()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("arm", ["left_manipulator", "right_manipulator"])

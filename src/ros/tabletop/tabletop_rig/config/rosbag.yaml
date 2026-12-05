@@ -13,6 +13,8 @@ topics:
 
   # Optitrack markers and rigid bodies, and their republished visualization messages
   - /markers
+  - /optitrack/frame_identity
+  - /tf_static
   - /markers_viz
   - /predicted_markers_viz
   - /rigid_bodies
@@ -23,39 +25,20 @@ topics:
   - /eyelink/sample_array
   - /predicted_markers
 
-  # Flir camera images and metadata
-  # We use the base image topic name as opposed to the one suffixed by the image
-  # transport (i.e. /image_topic vs /image_topic/compressed) since the rosbag
-  # recorded seems to only record the image topics that way.
-  - /cam_sync/left_front_top_cam/image_raw
-  - /cam_sync/left_front_top_cam/meta
-  - /cam_sync/left_front_top_cam/image_raw_unmatched
-  - /cam_sync/left_front_top_cam/meta_unmatched
-
-  - /cam_sync/left_back_top_cam/image_raw
-  - /cam_sync/left_back_top_cam/meta
-  - /cam_sync/left_back_top_cam/image_raw_unmatched
-  - /cam_sync/left_back_top_cam/meta_unmatched
-
-  - /cam_sync/left_bottom_cam/image_raw
-  - /cam_sync/left_bottom_cam/meta
-  - /cam_sync/left_bottom_cam/image_raw_unmatched
-  - /cam_sync/left_bottom_cam/meta_unmatched
-
-  - /cam_sync/right_front_top_cam/image_raw
-  - /cam_sync/right_front_top_cam/meta
-  - /cam_sync/right_front_top_cam/image_raw_unmatched
-  - /cam_sync/right_front_top_cam/meta_unmatched
-
-  - /cam_sync/right_back_top_cam/image_raw
-  - /cam_sync/right_back_top_cam/meta
-  - /cam_sync/right_back_top_cam/image_raw_unmatched
-  - /cam_sync/right_back_top_cam/meta_unmatched
-
-  - /cam_sync/right_bottom_cam/image_raw
-  - /cam_sync/right_bottom_cam/meta
-  - /cam_sync/right_bottom_cam/image_raw_unmatched
-  - /cam_sync/right_bottom_cam/meta_unmatched
+  # One authoritative pixel + native-metadata record per retained exposure.
+  # Exception-only drop records identify skipped callbacks even at bag edges.
+  - /cam_sync/left_front_top_cam/archive_frame
+  - /cam_sync/left_front_top_cam/archive_drop
+  - /cam_sync/left_back_top_cam/archive_frame
+  - /cam_sync/left_back_top_cam/archive_drop
+  - /cam_sync/left_bottom_cam/archive_frame
+  - /cam_sync/left_bottom_cam/archive_drop
+  - /cam_sync/right_front_top_cam/archive_frame
+  - /cam_sync/right_front_top_cam/archive_drop
+  - /cam_sync/right_back_top_cam/archive_frame
+  - /cam_sync/right_back_top_cam/archive_drop
+  - /cam_sync/right_bottom_cam/archive_frame
+  - /cam_sync/right_bottom_cam/archive_drop
 
   # CameraInfo is constant calibration data. Recorder preflight stores one
   # snapshot per camera in flir_preflight.yaml instead of duplicating it at

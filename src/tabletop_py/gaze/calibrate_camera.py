@@ -1,4 +1,5 @@
-"""Camera calibration from checkerboard pattern detection in video.
+"""Deprecated standalone checkerboard utility; do not use its error metric
+to validate 3D reconstructions. Verify calibration independently.
 
 This module provides tools for performing camera intrinsic calibration
 using a checkerboard pattern video. It detects checkerboard corners
@@ -181,6 +182,12 @@ def calibrate_camera(video_path, output_file, checkerboard_size=(9, 6)):
 
 
 if __name__ == "__main__":
+    import warnings
+
+    warnings.warn(
+        "Deprecated standalone calibration utility: do not use its reprojection statistic to validate 3D accuracy.",
+        FutureWarning,
+    )
     parser = argparse.ArgumentParser(
         description="Calibrate camera using a checkerboard video."
     )

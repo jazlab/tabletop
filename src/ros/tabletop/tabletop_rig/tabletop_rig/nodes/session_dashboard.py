@@ -29,17 +29,27 @@ from rclpy.qos import (
     QoSProfile,
     ReliabilityPolicy,
 )
-from std_msgs.msg import UInt16
+from std_msgs.msg import UInt16, UInt32
 from std_srvs.srv import Trigger
 from tabletop_interfaces.msg import EyelinkBatch, TaskEvent, TeensySensor
 from ur_msgs.msg import IOStates
 
 from tabletop_rig.nodes.ttl_dashboard import (
     EYELINK_MASK,
-    FLIR_CAMERA,
     FLIR_LINE,
     OptitrackTTLDetector,
 )
+from tabletop_rig.task_events import (
+    TASK_CANCELLED,
+    TASK_COMPLETED,
+    TASK_FAILED,
+)
+
+TASK_OUTCOMES = {
+    TASK_COMPLETED: "COMPLETE",
+    TASK_FAILED: "FAILED",
+    TASK_CANCELLED: "CANCELLED",
+}
 
 WINDOW_NAME = "TableTop Session Health"
 WIDTH = 1900
@@ -48,6 +58,7 @@ STREAM_STALE_SECONDS = 1.5
 RATE_WINDOW_SECONDS = 5.0
 TTL_SETTLE_SECONDS = 0.35
 TTL_HEALTH_WINDOW_SECONDS = 60.0
+MIN_MATCHED_PULSES = 20
 PERSIST_PATH = Path(
     os.environ.get(
         "TABLETOP_SESSION_DASHBOARD_STATE",
@@ -91,7 +102,7 @@ REQUIRED_COMPONENTS = {
     "robot_1": ("pose", "wrench", "io"),
     "robot_2": ("pose", "wrench"),
     "optitrack": ("markers",),
-    **{camera: ("metadata",) for camera in CAMERAS},
+    **{camera: ("metadata", "JPEG sample") for camera in CAMERAS},
 }
 MAIN_COMPONENT = {
     "teensy": "sensor",
@@ -105,15 +116,10 @@ TTL_TOLERANCE_SECONDS = {
     "eyelink": 0.100,
     "robot_1": 0.100,
     "optitrack": 0.200,
-    FLIR_CAMERA: 0.100,
+    **{camera: 0.100 for camera in CAMERAS},
 }
 TTL_NA_DETAIL = {
     "robot_2": "N/A - intentionally unwired",
-    **{
-        camera: "N/A - TTL wired to left back only"
-        for camera in CAMERAS
-        if camera != FLIR_CAMERA
-    },
 }
 
 TRANSPORT_LOSS_RE = re.compile(
@@ -258,6 +264,7 @@ class SessionHealthState:
         self.session_id = ""
         self.started_epoch = 0.0
         self.ended_epoch = 0.0
+        self.terminal_status = "ENDED/UNKNOWN"
         self.trial_count = 0
         self.object_misses = 0
         self.iti_total = 0.0
@@ -272,12 +279,15 @@ class SessionHealthState:
         self.components: dict[str, dict[str, ComponentState]] = {
             row: {} for row in ROWS
         }
-        self.reference_rises: list[float] = []
-        self.observed_rises: dict[str, list[float]] = {row: [] for row in ROWS}
+        # The health calculation only uses one minute of ~1 Hz pulses.
+        self.reference_rises = deque(maxlen=256)
+        self.observed_rises = {row: deque(maxlen=256) for row in ROWS}
         self.ttl_last_state: dict[str, bool | None] = {
             row: None for row in ROWS
         }
-        self.transport_totals: dict[str, int] = {}
+        self.transport_totals: dict[tuple[str, str], int] = {}
+        self._startup_loss: dict[tuple[str, str], int] = {}
+        self._poststart_keys: set[tuple[str, str]] = set()
         self.transport_session_lost: dict[str, int] = {}
         self.disk = DiskSnapshot(path=str(BAG_ROOT))
         self._seen_events: set[tuple] = set()
@@ -290,6 +300,7 @@ class SessionHealthState:
         self.session_id = session_id
         self.started_epoch = stamp
         self.ended_epoch = 0.0
+        self.terminal_status = "ENDED/UNKNOWN"
         self.trial_count = 0
         self.object_misses = 0
         self.iti_total = 0.0
@@ -299,10 +310,13 @@ class SessionHealthState:
         self.last_depresented = None
         self.last_depresented_by_arm = {"left": None, "right": None}
         self.components = {row: {} for row in ROWS}
-        self.reference_rises = []
-        self.observed_rises = {row: [] for row in ROWS}
+        self.reference_rises.clear()
+        for edges in self.observed_rises.values():
+            edges.clear()
         self.ttl_last_state = {row: None for row in ROWS}
         self.transport_session_lost = {}
+        self._startup_loss = self.transport_totals.copy()
+        self._poststart_keys.clear()
         self._completed = None
         try:
             self.persistence_path.unlink(missing_ok=True)
@@ -334,6 +348,8 @@ class SessionHealthState:
             self._seen_events.add(key)
 
             if message.event_type == TaskEvent.TASK_STARTED:
+                if self.started_epoch and stamp <= self.started_epoch:
+                    return
                 self._reset_for_session(message.session_id, stamp)
                 return
             if not self.running or message.session_id != self.session_id:
@@ -360,10 +376,15 @@ class SessionHealthState:
                     self.last_depresented_by_arm[arm] = stamp
             elif message.event_type == TaskEvent.OBJECT_MISS:
                 self.object_misses += 1
+            elif message.event_type in TASK_OUTCOMES:
+                self.terminal_status = TASK_OUTCOMES[message.event_type]
             elif message.event_type == TaskEvent.TASK_ENDED:
                 self.ended_epoch = max(stamp, self.started_epoch)
                 self.running = False
-                completed = self._make_snapshot(now, status="COMPLETE")
+                completed = self._make_snapshot(
+                    now, status=self.terminal_status, now_epoch=stamp
+                )
+                self.transport_totals.clear()
                 self._completed = completed
         if completed is not None:
             self._save_completed(completed)
@@ -405,17 +426,57 @@ class SessionHealthState:
             if stamp not in self.reference_rises:
                 self.reference_rises.append(stamp)
 
-    def record_transport_log(self, text: str) -> None:
+    def record_transport_log(
+        self, text: str, stamp: float | None = None, publisher: str = ""
+    ) -> None:
         match = TRANSPORT_LOSS_RE.search(text)
         if match is None:
             return
         topic, value = match.groups()
         with self.lock:
+            if (
+                self.running
+                and publisher.startswith("rosbag2_recorder_")
+                and publisher
+                != (
+                    "rosbag2_recorder_"
+                    + re.sub(r"[^A-Za-z0-9_]", "_", self.session_id)
+                )
+            ):
+                return
             current = int(value)
-            previous = self.transport_totals.get(topic)
-            self.transport_totals[topic] = current
+            if (
+                stamp is not None
+                and self.ended_epoch
+                and stamp <= self.ended_epoch
+            ):
+                return
+            key = (publisher, topic)
+            previous = self.transport_totals.get(key)
+            if (
+                self.running
+                and stamp is not None
+                and stamp < self.started_epoch
+            ):
+                # /rosout and task events use different subscriptions. A startup
+                # total arriving late still belongs to startup, even if we've
+                # already displayed part of it as post-start loss.
+                old = self._startup_loss.get(key, 0)
+                if current > old:
+                    self._startup_loss[key] = current
+                    if key in self._poststart_keys:
+                        self.transport_session_lost[topic] = max(
+                            0,
+                            self.transport_session_lost.get(topic, 0)
+                            - (current - old),
+                        )
+                    else:
+                        self.transport_totals[key] = current
+                return
+            self.transport_totals[key] = current
             if not self.running:
                 return
+            self._poststart_keys.add(key)
             if previous is None or current < previous:
                 increment = current
             else:
@@ -460,13 +521,16 @@ class SessionHealthState:
             if window_start <= stamp <= mature_before
         ]
         if row == "teensy":
-            if mature_refs:
+            if len(mature_refs) >= MIN_MATCHED_PULSES:
                 return (
                     "INTACT",
                     f"{len(mature_refs)} source pulses in past 60 s",
                 )
             if window_ready:
-                return "MISS", "No source pulses in past 60 s"
+                return (
+                    "MISS",
+                    f"{len(mature_refs)} source pulses in past 60 s; need {MIN_MATCHED_PULSES}",
+                )
             return "WAITING", "Checking source TTL for 60 s"
 
         tolerance = TTL_TOLERANCE_SECONDS.get(row)
@@ -492,17 +556,20 @@ class SessionHealthState:
             if distance <= tolerance:
                 matched += 1
                 used.add(index)
-        if matched:
+        if matched >= MIN_MATCHED_PULSES:
             return (
                 "INTACT",
                 f"{matched}/{len(mature_refs)} pulses matched in past 60 s",
             )
         if window_ready:
-            return "MISS", "No matched pulses in past 60 s"
+            return (
+                "MISS",
+                f"{matched}/{len(mature_refs)} matched in past 60 s; need {MIN_MATCHED_PULSES}",
+            )
         if mature_refs:
             return (
                 "WAITING",
-                f"Checking TTL: 0/{len(mature_refs)} recent matches",
+                f"Checking TTL: {matched}/{len(mature_refs)} recent matches",
             )
         return "WAITING", "Checking TTL for 60 s"
 
@@ -521,7 +588,11 @@ class SessionHealthState:
             ]
             if len(fresh) == len(required):
                 streaming = "LIVE"
-                stream_detail = ", ".join(required)
+                stream_detail = (
+                    "encoder sample (not disk)"
+                    if row in CAMERAS
+                    else ", ".join(required)
+                )
             elif fresh:
                 streaming = "PARTIAL"
                 missing = [name for name in required if name not in fresh]
@@ -556,7 +627,7 @@ class SessionHealthState:
             current_status = "RUNNING"
         elif self.session_seen:
             duration = max(0.0, self.ended_epoch - self.started_epoch)
-            current_status = "COMPLETE"
+            current_status = self.terminal_status
         else:
             duration = 0.0
             current_status = "WAITING"
@@ -615,7 +686,10 @@ class SessionHealthState:
         try:
             with self.persistence_path.open(encoding="utf-8") as file:
                 data = json.load(file)
-            if data.get("status") != "COMPLETE":
+            if data.get("status") not in (
+                *TASK_OUTCOMES.values(),
+                "ENDED/UNKNOWN",
+            ):
                 return None
             rows = {}
             row_fields = RowSnapshot.__dataclass_fields__
@@ -632,7 +706,7 @@ class SessionHealthState:
             self.session_seen = True
             self.session_id = str(data.get("session_id", ""))
             return SessionSnapshot(
-                status="COMPLETE",
+                status=data["status"],
                 session_id=self.session_id,
                 duration_seconds=float(data.get("duration_seconds", 0.0)),
                 trial_count=int(data.get("trial_count", 0)),
@@ -688,7 +762,7 @@ class SessionHealthNode(Node):
             self.create_subscription(
                 Log,
                 "/rosout",
-                lambda msg: self.state.record_transport_log(msg.msg),
+                self._transport_log_callback,
                 rosout_qos,
             ),
             self.create_subscription(
@@ -743,6 +817,16 @@ class SessionHealthNode(Node):
         for camera in CAMERAS:
             self._dashboard_subscriptions.append(
                 self.create_subscription(
+                    UInt32,
+                    f"/cam_sync/{camera}/archive_sample",
+                    lambda msg, camera=camera: self._camera_sample_callback(
+                        camera, msg
+                    ),
+                    sensor_qos,
+                )
+            )
+            self._dashboard_subscriptions.append(
+                self.create_subscription(
                     ImageMetaData,
                     f"/cam_sync/{camera}/meta",
                     lambda msg, camera=camera: self._camera_callback(
@@ -756,6 +840,18 @@ class SessionHealthNode(Node):
 
     def _now_epoch(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
+
+    def _transport_log_callback(self, msg) -> None:
+        self.state.record_transport_log(
+            msg.msg, _stamp_seconds(msg.stamp), msg.name
+        )
+
+    def _camera_sample_callback(self, camera, msg) -> None:
+        if msg.data > 0:
+            self.state.record_component(camera, "JPEG sample")
+        else:
+            with self.state.lock:
+                self.state.components[camera].pop("JPEG sample", None)
 
     def _task_event_callback(self, message: TaskEvent) -> None:
         self.state.record_event(message)
@@ -827,12 +923,11 @@ class SessionHealthNode(Node):
 
     def _camera_callback(self, camera: str, message: ImageMetaData) -> None:
         self.state.record_component(camera, "metadata")
-        if camera == FLIR_CAMERA:
-            self.state.record_ttl_state(
-                camera,
-                bool(int(message.line_status) & (1 << FLIR_LINE)),
-                _stamp_seconds(message.header.stamp),
-            )
+        self.state.record_ttl_state(
+            camera,
+            bool(int(message.line_status) & (1 << FLIR_LINE)),
+            _stamp_seconds(message.header.stamp),
+        )
 
     def _markers_callback(self, message: Markers) -> None:
         stamp = _stamp_seconds(message.header.stamp)
@@ -950,7 +1045,13 @@ def _status_color(value: str) -> tuple[int, int, int]:
         return GREEN
     if value in ("PARTIAL", "WAITING", "N/A", "RUNNING"):
         return AMBER if value != "RUNNING" else BLUE
-    return RED if value in ("MISS", "NO DATA") else GREY
+    return (
+        RED
+        if value in ("MISS", "NO DATA", "FAILED")
+        else AMBER
+        if value == "CANCELLED"
+        else GREY
+    )
 
 
 def _metric_card(
@@ -1025,9 +1126,9 @@ def render_dashboard(
         (
             350,
             638,
-            "Trials",
+            "Pose arrivals",
             str(snapshot.trial_count),
-            "successful presentations",
+            "not confirmed reveals",
             GREEN,
         ),
         (

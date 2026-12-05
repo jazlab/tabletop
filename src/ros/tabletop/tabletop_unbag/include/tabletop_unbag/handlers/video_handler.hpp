@@ -60,7 +60,8 @@ public:
 
   static bool handles(const std::string& ros_type)
   {
-    return ros_type == "sensor_msgs/msg/Image" || ros_type == "sensor_msgs/msg/CompressedImage";
+    return ros_type == "sensor_msgs/msg/Image" || ros_type == "sensor_msgs/msg/CompressedImage" ||
+           ros_type == "flir_camera_msgs/msg/ArchiveFrame";
   }
 
   VideoHandler(TopicInfo topic, const std::string& output_dir, const UnbagOptions& options);
@@ -109,6 +110,7 @@ private:
   std::filesystem::path sidecar_part_path_;
   std::filesystem::path sidecar_final_path_;
   std::ofstream sidecar_;
+  std::string archive_fields_;  ///< Native evidence from this frame (single ordered consumer).
 
   AVFormatContext* format_context_ = nullptr;
   AVCodecContext* codec_context_ = nullptr;

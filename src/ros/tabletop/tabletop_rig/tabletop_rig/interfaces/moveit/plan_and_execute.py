@@ -260,6 +260,7 @@ class PlanAndExecuteInterface(BaseInterface):
             FollowJointTrajectory,
             action_name,
             callback_group=MutuallyExclusiveCallbackGroup(),
+            dispatch_guard=node.guard_robot_dispatch,
         )
 
         self.log(f"Waiting for {action_name} to become available")
@@ -1190,6 +1191,13 @@ class PlanAndExecuteInterface(BaseInterface):
             ) from exc
         try:
             self._check_execution_shutdown(trajectory.joint_model_group_name)
+            # Start-state and velocity checks can consume the last fresh
+            # sample's lifetime. Recheck the rig gate before submission.
+            if not self._safe_to_execute_condition():
+                raise NotSafeToExecuteError(
+                    "Not safe to execute at trajectory submission.",
+                    group_name=trajectory.joint_model_group_name,
+                )
             goal_handle = await self._execution_client.send_goal_async(
                 FollowJointTrajectory.Goal(
                     trajectory=traj_msg,

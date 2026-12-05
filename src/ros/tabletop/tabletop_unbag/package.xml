@@ -18,6 +18,9 @@
   <depend>rcutils</depend>
   <depend>fastcdr</depend>
   <depend>sensor_msgs</depend>
+  <depend>flir_camera_msgs</depend>
+  <depend>mcap_vendor</depend>
+  <depend>rosidl_runtime_c</depend>
   <depend>cv_bridge</depend>
   <depend>libopencv-dev</depend>
   <depend>libavcodec-dev</depend>
@@ -30,6 +33,13 @@
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>ament_index_python</test_depend>
+  <test_depend>rosbag2_py</test_depend>
+  <test_depend>rclpy</test_depend>
+  <test_depend>std_msgs</test_depend>
+  <test_depend>python3-opencv</test_depend>
+  <test_depend>python3-yaml</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

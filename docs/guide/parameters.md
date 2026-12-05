@@ -129,7 +129,7 @@ Shared defaults live in `common_manipulation_interface`; per-arm sections
 | --- | --- |
 | `test_object_attached.enable` | If `false`, skip the post-grasp effort check. |
 | `test_object_attached.joint_name` | Joint whose effort is sampled for attachment detection. |
-| `test_object_attached.effort_threshold` | Effort threshold (Nm) compared with `greater_than` to confirm attachment. |
+| `test_object_attached.effort_threshold` | On the physical UR driver, this is measured joint motor current (A), not joint torque. No change to the numerical threshold. The separate end-effector wrench reports forces in N and torques in N·m. |
 | `detach_velocity_scaling_factor` | Velocity scaling (0–1) applied when detaching an object from its mount. |
 | `skip_idle_on_return` | If `true`, skip moving to the idle pose when returning from the presented state. |
 | `skip_fetched_on_fetch` | If `true`, skip the fetched pose when the object is already beyond the pre-fetch waypoint. |

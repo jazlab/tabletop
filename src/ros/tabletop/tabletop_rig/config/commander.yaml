@@ -125,6 +125,8 @@
         required_time: 0.5
         # Maximum age (seconds) of the last TeensySensor message before the
         # sensor is considered stale and safe_to_execute returns False.
+        # After startup a host-monotonic receipt gap this long also latches
+        # a fatal stop of BOTH robots (including outside presentation).
         max_sensor_delay: 0.1
         # When true, robot motion additionally requires BOTH arm locks engaged
         # (not just the safety laser); default false preserves current
@@ -281,7 +283,7 @@
         object_id: test_object
         # Number of JointState samples to collect during the check window.
         num_samples: 2500
-        # Elbow joint effort threshold (Nm); compared with greater_than flag.
+        # Physical UR driver joint effort is motor current (A), not torque.
         effort_threshold: -1.615
         # If false, effort must be less than effort_threshold to confirm attachment.
         greater_than: false

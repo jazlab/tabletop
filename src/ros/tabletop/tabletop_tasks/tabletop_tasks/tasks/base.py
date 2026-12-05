@@ -32,6 +32,7 @@ from typing import Any
 from rclpy.impl.rcutils_logger import RcutilsLogger
 from rpyutils.import_c_library import importlib
 from tabletop_interfaces.msg import TaskEvent
+from tabletop_rig import task_events
 from tabletop_rig.exceptions import (
     ManipulationContextExitedError,
     PlanningError,
@@ -241,6 +242,27 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
             tg.create_task(self.commander.lock_arm("both"))
             tg.create_task(self.commander.occlude_smartglass())
 
+    def _publish_phase(self, event_type: int, trial_spec: TrialSpec) -> None:
+        self.commander.publish_task_event(
+            event_type,
+            trial_number=trial_spec.trial_number,
+            group_name=trial_spec.group_name,
+            object_id=trial_spec.object_id,
+        )
+
+    async def _command_reveal(
+        self, trial_spec: TrialSpec, *, reward=False
+    ) -> None:
+        # Timestamp host intent before the service call. A timeout/cancellation
+        # after dispatch is NOT evidence that the pane was transparent.
+        self._publish_phase(
+            task_events.REWARD_REVEAL_COMMANDED
+            if reward
+            else task_events.SMARTGLASS_REVEAL_COMMANDED,
+            trial_spec,
+        )
+        await self.commander.reveal_smartglass()
+
     async def _run_one_trial_attempt(
         self, trial_spec: TrialSpec
     ) -> TrialFeedback | None:
@@ -312,15 +334,40 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
 
                 return feedback
         except ManipulationContextExitedError as error:
-            if presented and not unpresented:
-                assert self._trial_lock.locked()
-                self._trial_lock.release()
             error.reached_presentation = (
                 error.reached_presentation or reached_presentation
             )
             raise
+        finally:
+            if presented and not unpresented:
+                self._trial_lock.release()
 
     async def _run_one_trial(
+        self, trial_spec: TrialSpec
+    ) -> TrialFeedback | None:
+        """Publish exactly one terminal outcome for the logical trial."""
+        outcome = task_events.TRIAL_FAILED
+        try:
+            feedback = await self._retry_trial(trial_spec)
+        except asyncio.CancelledError:
+            outcome = (
+                task_events.TRIAL_FAILED
+                if self.commander.rig_safety_faulted
+                else task_events.TRIAL_CANCELLED
+            )
+            raise
+        else:
+            if feedback is None:
+                outcome = task_events.TRIAL_FAILED
+            elif feedback.timeout:
+                outcome = task_events.TRIAL_TIMED_OUT
+            else:
+                outcome = task_events.TRIAL_COMPLETED
+            return feedback
+        finally:
+            self._publish_phase(outcome, trial_spec)
+
+    async def _retry_trial(
         self, trial_spec: TrialSpec
     ) -> TrialFeedback | None:
         """Run a trial with at most one immediate planning-failure restart.
@@ -367,6 +414,9 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
                     f"{trial_spec.object_id} failed planning; restarting the "
                     "same trial immediately (retry 1/1)",
                     severity="WARN",
+                )
+                self._publish_phase(
+                    task_events.TRIAL_ATTEMPT_RETRYING, trial_spec
                 )
                 # Let any currently presented opposite-arm trial finish before
                 # the restart. This changes only the failure path.

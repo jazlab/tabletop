@@ -32,6 +32,7 @@
 #include <utility>
 
 #include <cv_bridge/cv_bridge.hpp>
+#include <flir_camera_msgs/msg/archive_frame.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <sensor_msgs/image_encodings.hpp>
@@ -230,6 +231,11 @@ void VideoHandler::discover_resume_point()
 void VideoHandler::begin_write()
 {
   std::error_code ec;
+  if (topic_.type == "flir_camera_msgs/msg/ArchiveFrame" && !overwrite_ && fs::exists(video_dir_) &&
+      !fs::is_empty(video_dir_))
+  {
+    throw std::runtime_error("Bundled camera export requires fresh video outputs: " + video_dir_.string());
+  }
   if (overwrite_ && fs::exists(video_dir_, ec))
   {
     fs::remove_all(video_dir_, ec);
@@ -252,7 +258,35 @@ void VideoHandler::begin_write()
 cv::Mat VideoHandler::decode(const rcutils_uint8_array_t& data, int64_t& header_stamp_ns)
 {
   cv::Mat image;
-  if (topic_.type == "sensor_msgs/msg/CompressedImage")
+  if (topic_.type == "flir_camera_msgs/msg/ArchiveFrame")
+  {
+    const auto message = deserialize<flir_camera_msgs::msg::ArchiveFrame>(data);
+    if (message.format != "bgr8; jpeg compressed bgr8")
+    {
+      throw std::runtime_error("Unsupported ArchiveFrame format: " + message.format);
+    }
+    const auto& jpeg = message.data;
+    if (jpeg.size() < 4 || jpeg[0] != 0xff || jpeg[1] != 0xd8 ||
+        jpeg[jpeg.size() - 2] != 0xff || jpeg.back() != 0xd9)
+    {
+      throw std::runtime_error("Missing JPEG SOI/EOI markers in ArchiveFrame");
+    }
+    header_stamp_ns = static_cast<int64_t>(message.header.stamp.sec) * 1000000000LL + message.header.stamp.nanosec;
+    // IMREAD_COLOR would silently promote a mislabeled grayscale JPEG to BGR.
+    image = cv::imdecode(message.data, cv::IMREAD_UNCHANGED);
+    if (image.empty() || image.type() != CV_8UC3)
+    {
+      throw std::runtime_error("ArchiveFrame JPEG does not decode as three-channel 8-bit color");
+    }
+    std::ostringstream row;
+    row << ',' << message.camera_frame_id << ',' << message.camera_time << ',' << message.host_arrival_time
+        << ',' << message.line_status << ',' << message.camera_frame_id_valid << ',' << message.camera_time_valid
+        << ',' << message.line_status_valid << ',' << message.synchronized_timestamp_valid
+        << ',' << message.brightness << ',' << message.exposure_time << ',' << message.max_exposure_time
+        << ',' << std::setprecision(9) << message.gain;
+    archive_fields_ = row.str();
+  }
+  else if (topic_.type == "sensor_msgs/msg/CompressedImage")
   {
     const auto message = deserialize<sensor_msgs::msg::CompressedImage>(data);
     header_stamp_ns = static_cast<int64_t>(message.header.stamp.sec) * 1000000000LL +
@@ -387,7 +421,14 @@ void VideoHandler::open_segment(const cv::Mat& image, int64_t header_stamp_ns)
   {
     throw std::runtime_error("Failed to open timestamp sidecar: " + sidecar_part_path_.string());
   }
-  sidecar_ << "segment_frame_index,header_stamp_ns,bag_time_ns,video_pts_us,pts_adjusted\n";
+  sidecar_ << "segment_frame_index,header_stamp_ns,bag_time_ns,video_pts_us,pts_adjusted";
+  if (topic_.type == "flir_camera_msgs/msg/ArchiveFrame")
+  {
+    sidecar_ << ",camera_frame_id,camera_time,host_arrival_time,line_status,camera_frame_id_valid,"
+                "camera_time_valid,line_status_valid,synchronized_timestamp_valid,brightness,exposure_time,"
+                "max_exposure_time,gain";
+  }
+  sidecar_ << '\n';
   segment_start_stamp_ns_ = header_stamp_ns;
   previous_stamp_ns_ = header_stamp_ns;
   previous_pts_us_ = -1;
@@ -453,7 +494,7 @@ void VideoHandler::encode_frame(const cv::Mat& image, int64_t header_stamp_ns, i
   drain_encoder(false);
 
   sidecar_ << segment_frame_index_ << ',' << header_stamp_ns << ',' << bag_time_ns << ',' << pts_us << ','
-           << (adjusted ? 1 : 0) << '\n';
+           << (adjusted ? 1 : 0) << archive_fields_ << '\n';
   if (!sidecar_)
   {
     throw std::runtime_error("Failed writing timestamp sidecar: " + sidecar_part_path_.string());

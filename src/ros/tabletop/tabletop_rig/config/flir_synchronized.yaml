@@ -1,8 +1,8 @@
 # Configuration for the spinnaker_synchronized_camera_driver.
 #
 # All cameras are externally triggered by a shared hardware sync pulse on
-# `common.trigger_source`. The driver groups frames that share the same
-# external trigger count and publishes them with identical timestamps. Each
+# `common.trigger_source`. The live driver's identical timestamp is a host
+# arrival estimate, not proof the exposures shared a trigger. Each
 # camera has its own master exposure controller that regulates exposure_time
 # and gain individually based on the camera's brightness — useful when
 # cameras view the scene from different angles / lighting.
@@ -23,28 +23,6 @@ camera_types:
   right_back_top_cam: blackfly_s
   right_bottom_cam: blackfly_s
 
-image_transport_plugins:
-  enable_pub_plugins:
-    # - image_transport/foxglove
-    # - image_transport/ffmpeg
-    - image_transport/compressed
-    # - image_transport/raw
-  foxglove:
-    encoder: h264_nvenc
-    encoder_av_options: "preset:p4,tune:ull"
-    # bit_rate: 16485760
-    # qmax: 3
-    gop_size: 1
-  ffmpeg:
-    encoder: h264_nvenc
-    encoder_av_options: "preset:p4,tune:ull"
-  compressed:
-    jpeg_quality: 80
-    jpeg_compress_bayer: true
-    # png_level: 9
-    format: jpeg
-  jpeg_compress_bayer: true
-
 # Shared camera parameters. Merged with the per-camera entry in `camera_params`
 # (per-camera values win). Keys here become `{cam_name}.{key}` for the
 # SynchronizedCameraDriver.
@@ -63,6 +41,8 @@ camera_params_common:
   # Acquisition must not depend on transient DDS subscriber discovery.
   connect_while_subscribed: false
   image_queue_size: 10
+  archive_frames: true
+  archive_jpeg_quality: 80
   buffer_queue_size: 10
   metadata_queue_size: 512
   acquisition_timeout: 5.0
@@ -110,8 +90,9 @@ camera_params_common:
   # not a global key for matching equal IDs across cameras. The shared time
   # estimator groups frames using callback host times. See the hardware guide
   # for offline alignment caveats.
-  # Line3 is the ~1 Hz jittered sync input on every camera. The line-status
-  # chunk samples it at exposure end; Line0 remains the separate 120 Hz trigger.
+  # Configure Line3 on every camera. This does not establish physical wiring:
+  # verify multiple jittered TTL edges on each participating camera. The chunk
+  # samples Line3 at exposure end; Line0 remains the separate 120 Hz trigger.
   line3_selector: Line3
   line3_linemode: Input
   chunk_mode_active: true

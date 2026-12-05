@@ -9,6 +9,7 @@ from tabletop_rig.nodes.session_dashboard import (
     StopControlSnapshot,
     render_dashboard,
 )
+from tabletop_rig.task_events import TASK_COMPLETED, TASK_FAILED
 
 
 def _event(
@@ -69,6 +70,7 @@ def test_session_metrics_persist_until_next_start(tmp_path):
     state.record_event(
         _event(TaskEvent.OBJECT_MISS, 142.0, object_id="object_4")
     )
+    state.record_event(_event(TASK_COMPLETED, 149.9), now=1.9)
     state.record_event(_event(TaskEvent.TASK_ENDED, 150.0), now=2.0)
 
     snapshot = state.snapshot(now=3.0, now_epoch=500.0)
@@ -116,10 +118,15 @@ def test_transport_loss_baseline(tmp_path):
     row = state.snapshot(now=1.4, now_epoch=101.0).rows[camera]
     assert row.transport_lost == 5
     assert not hasattr(row, "estimated_lost")
-    assert row.streaming == "LIVE"
+    assert row.streaming == "PARTIAL"
+    state.record_component(camera, "JPEG sample", now=1.35)
+    assert (
+        state.snapshot(now=1.4, now_epoch=101.0).rows[camera].streaming
+        == "LIVE"
+    )
 
 
-def test_ttl_miss_requires_full_minute_without_a_match(tmp_path):
+def test_ttl_a_single_match_in_a_full_minute_is_not_intact(tmp_path):
     state = SessionHealthState(tmp_path / "health.json")
     state.record_event(_event(TaskEvent.TASK_STARTED, 100.0), now=1.0)
     state.record_reference_rise(101.0)
@@ -129,12 +136,44 @@ def test_ttl_miss_requires_full_minute_without_a_match(tmp_path):
         state.record_reference_rise(float(reference))
 
     row = state.snapshot(now=2.0, now_epoch=160.5).rows["eyelink"]
-    assert row.ttl_status == "INTACT"
+    assert row.ttl_status == "MISS"
     assert "past 60 s" in row.ttl_detail
 
     row = state.snapshot(now=3.0, now_epoch=161.5).rows["eyelink"]
     assert row.ttl_status == "MISS"
-    assert row.ttl_detail == "No matched pulses in past 60 s"
+    assert row.ttl_detail.startswith("0/")
+
+
+def test_twenty_distinct_matches_and_session_scoped_loss(tmp_path):
+    state = SessionHealthState(tmp_path / "health.json")
+    state.record_event(_event(TaskEvent.TASK_STARTED, 100))
+    msg = "Messages lost on transport layer for topic '/markers'. Total lost: "
+    state.record_transport_log(msg + "12", 102, "rosbag2_recorder_session_1")
+    state.record_event(_event(TASK_FAILED, 150))
+    state.record_event(_event(TaskEvent.TASK_ENDED, 151))
+    assert (
+        SessionHealthState(state.persistence_path).snapshot().status
+        == "FAILED"
+    )
+    state.record_transport_log(msg + "4", 199, "rosbag2_recorder_session_2")
+    state.record_event(
+        _event(TaskEvent.TASK_STARTED, 200, session_id="session-2")
+    )
+    state.record_transport_log(msg + "15", 205, "rosbag2_recorder_session_1")
+    state.record_transport_log(msg + "17", 206, "rosbag2_recorder_session_2")
+    for i in range(20):
+        t = 205.0 + i
+        state.record_reference_rise(t)
+        state.record_ttl_state("eyelink", False, t - 0.1)
+        state.record_ttl_state("eyelink", True, t + 0.01)
+    snap = state.snapshot(now=99, now_epoch=260)
+    assert snap.rows["eyelink"].ttl_status == "INTACT"
+    assert snap.rows["optitrack"].transport_lost == 13
+    state.record_transport_log(msg + "7", 199.5, "rosbag2_recorder_session_2")
+    assert (
+        state.snapshot(now=99, now_epoch=260).rows["optitrack"].transport_lost
+        == 10
+    )
 
 
 def test_ttl_waits_during_initial_health_window(tmp_path):

@@ -49,6 +49,15 @@ def _write_flir_preflight(session_dir):
         )
 
 
+def test_unreadable_camera_full_scan_is_error_but_shutdown_is_unverified(tmp_path):
+    topic = "/cam_sync/left_bottom_cam/archive_frame"
+    _write_metadata(tmp_path, {topic: 1})  # No readable splits exist.
+    for full, expected in ((False, "WARN"), (True, "ERROR")):
+        report = build_session_report(tmp_path, full_archive=full)
+        row = next(c for c in report["checks"] if c["name"] == "left_bottom_cam")
+        assert row["level"] == expected and "unverified" in row["detail"]
+
+
 def _complete_counts():
     counts = {
         topic: 100
@@ -66,7 +75,7 @@ def _complete_counts():
     return counts
 
 
-def test_complete_session_passes_and_is_written(tmp_path):
+def test_legacy_counts_and_edf_saved_are_not_exhaustive_verification(tmp_path):
     _write_metadata(tmp_path, _complete_counts())
     _write_flir_preflight(tmp_path)
     (tmp_path / "eye.edf").write_bytes(b"edf")
@@ -85,12 +94,12 @@ def test_complete_session_passes_and_is_written(tmp_path):
 
     report = generate_session_report(tmp_path)
 
-    assert report["overall"] == "PASS"
+    assert report["overall"] == "WARN"
     assert (
         json.loads((tmp_path / "session_integrity.json").read_text())[
             "overall"
         ]
-        == "PASS"
+        == "WARN"
     )
 
 
@@ -144,12 +153,12 @@ def test_archived_unmatched_camera_frames_are_reported(tmp_path):
 
     details = {check["name"]: check for check in report["checks"]}
     assert details["left_back_top_cam"]["level"] == "WARN"
-    assert "archived_unmatched_images=7" in details[
-        "left_back_top_cam"
-    ]["detail"]
-    assert "archived_unmatched_meta=7" in details["left_back_top_cam"][
-        "detail"
-    ]
+    assert (
+        "archived_unmatched_images=7" in details["left_back_top_cam"]["detail"]
+    )
+    assert (
+        "archived_unmatched_meta=7" in details["left_back_top_cam"]["detail"]
+    )
 
 
 def test_generate_waits_for_delayed_eyelink_source_report(tmp_path):

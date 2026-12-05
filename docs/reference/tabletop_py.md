@@ -7,8 +7,20 @@ wrapped by `tabletop_rig` nodes and also exposes the `tt-gaze-*` and
 
 ## Gaze estimation — `tabletop_py.gaze`
 
-The offline gaze calibration/estimation pipeline (preprocess → train →
-predict → visualize) plus EDF parsing and synchronization helpers.
+For new studies use the [pupil-corrected pursuit workflow](../guide/pupil-corrected-gaze.md):
+train on movement, score held-out fixations, and report Euclidean 3D RMSE.
+
+::: tabletop_py.gaze.pursuit_alignment
+::: tabletop_py.gaze.pupil_corrected
+
+**Legacy reference only:** the old calibration, preprocessor, train and predict
+commands are deprecated. The old preprocessor's timestamp test can pass a
+frozen clock. Historical `rmse` values from these commands averaged axes; do
+not compare those values with 3D RMSE. New legacy runs use 3D RMSE and
+distinct `held_out_` and `all_rows_` file prefixes. The old sync aligner can
+mispair pulses and write offset-only times despite drift; the standalone
+checkerboard utility's reprojection score understates error. Neither is a
+recommended validation tool. The EDF reader itself is **not** deprecated.
 
 ::: tabletop_py.gaze.calibrate
 ::: tabletop_py.gaze.preprocess

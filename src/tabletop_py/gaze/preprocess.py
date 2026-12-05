@@ -1,4 +1,6 @@
-"""Data preprocessing pipeline for gaze estimation calibration.
+"""Deprecated gaze preprocessor; its legacy clock validator is not a quality gate.
+
+Use gaze.pursuit_alignment for new pursuit recordings.
 
 This module handles preprocessing of eye tracking (EyeLink) and motion
 capture (OptiTrack) data for gaze estimation model training. It provides
@@ -1160,7 +1162,7 @@ def main(args=None):
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Clean the eye tracker and optical marker data."
+        description="Deprecated legacy preprocessing; use tt-gaze-align-pursuit for new studies."
     )
     parser.add_argument(
         "-d",

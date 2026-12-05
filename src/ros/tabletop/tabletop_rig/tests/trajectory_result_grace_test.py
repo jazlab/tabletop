@@ -154,7 +154,7 @@ def test_success_status_missing_result_fails_if_rig_is_not_safe(monkeypatch):
         delay=1.0,
     )
     interface = _make_interface(client, grace=0.02)
-    safety_states = iter([True, False])
+    safety_states = iter([True, True, False])
     interface._safe_to_execute_condition = lambda: next(safety_states)
 
     with pytest.raises(

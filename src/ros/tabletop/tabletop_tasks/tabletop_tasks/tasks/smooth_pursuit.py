@@ -10,6 +10,7 @@ The task supports several motion types:
 - Random: Random waypoints within a bounding box
 - Depth sweep: Smooth near–far loops through a grid of viewing directions
 - Bearing depth: Repeat one angular figure at different viewing distances
+- Uniform raster: Smooth, four-parity sweep through all 2 cm cubes
 - Static grid: Standalone fixation block
 
 This task does not use the standard trial-based structure. Instead, it
@@ -27,6 +28,7 @@ Example:
 """
 
 import asyncio
+import json
 import math
 from collections.abc import Iterator, Mapping
 from itertools import product
@@ -46,10 +48,17 @@ from tabletop_rig.nodes.commander import (
 )
 from tabletop_rig.utils.ros import pose_stamped_msg
 
+from tabletop_py.gaze.rig_geometry import (
+    MARKER_TO_LED_M,
+    OPTITRACK_ORIGIN_M,
+    WORLD_FROM_OPTITRACK_RPY,
+)
 from tabletop_tasks.tasks.base import BaseTask
 from tabletop_tasks.tasks.gaze_bearing_depth import gaze_bearing_depth_offsets
 from tabletop_tasks.tasks.gaze_corner_timing import pursuit_turn_clock
 from tabletop_tasks.tasks.gaze_depth_sweep import gaze_depth_sweep_offsets
+from tabletop_tasks.tasks.gaze_raster import raster_samples
+from tabletop_tasks.tasks.gaze_raster_moveit import plan_gaze_raster
 from tabletop_tasks.tasks.invariant_affordance import (
     stretch_trajectory_to_duration,
 )
@@ -57,11 +66,17 @@ from tabletop_tasks.tasks.invariant_affordance import (
 _TIMED_PURSUIT_EVENTS = {
     "depth_sweep": "DEPTH_SWEEP",
     "bearing_depth": "BEARING_DEPTH",
+    "uniform_raster": "RASTER",
 }
 
 _BEARING_DEPTH_LIN_OPTIONS = {
     "planning_velocity_scaling_factor": 0.25,
     "planning_acceleration_scaling_factor": 0.20,
+}
+
+_RASTER_LIN_OPTIONS = {
+    "planning_velocity_scaling_factor": 0.15,
+    "planning_acceleration_scaling_factor": 0.10,
 }
 
 
@@ -90,7 +105,7 @@ class SmoothPursuitTask(BaseTask):
         commander: Commander,
         *,
         motion_type: Literal[
-            "spiral", "sin", "random", "depth_sweep", "bearing_depth", "static_grid"
+            "spiral", "sin", "random", "depth_sweep", "bearing_depth", "static_grid", "uniform_raster"
         ],
         motion_kwargs: Mapping[str, Any],
         num_repetitions: int,
@@ -103,13 +118,15 @@ class SmoothPursuitTask(BaseTask):
         pursuit_duration_seconds: float | None = None,
         static_block_seconds: float | None = None,
         corner_speed_fraction: float | None = None,
+        marker_description: str = "loose marker fixed to the pursuit target above the LED",
+        marker_to_led_m: tuple[float, float, float] = MARKER_TO_LED_M,
     ):
         """Initialize the smooth pursuit task.
 
         Args:
             commander: Commander instance for robot interaction.
             motion_type: "spiral", "sin", "random", "depth_sweep",
-                "bearing_depth", or "static_grid" for a standalone fixation grid.
+                "bearing_depth", "uniform_raster", or "static_grid" for a standalone fixation grid.
             motion_kwargs: Keyword arguments for the trajectory generator.
                 For spiral: center_pose, radius, length, num_revolutions,
                     num_segments.
@@ -155,9 +172,10 @@ class SmoothPursuitTask(BaseTask):
             raise ValueError("A static block duration applies only to a static grid")
         self._pursuit_event = _TIMED_PURSUIT_EVENTS.get(motion_type)
         if self._pursuit_event is not None and num_repetitions != 1:
-            raise ValueError("A depth calibration path must run exactly once")
+            raise ValueError("A timed calibration path must run exactly once")
         if pursuit_duration_seconds is not None and (
             self._pursuit_event is None
+            or motion_type == "uniform_raster"
             or not math.isfinite(pursuit_duration_seconds)
             or pursuit_duration_seconds <= 0
         ):
@@ -167,11 +185,11 @@ class SmoothPursuitTask(BaseTask):
         if static_hold_seconds is not None:
             if (
                 motion_type
-                not in ("sin", "depth_sweep", "bearing_depth", "static_grid")
+                not in ("sin", "depth_sweep", "bearing_depth", "static_grid", "uniform_raster")
                 or num_repetitions < 1
             ):
                 raise ValueError(
-                    "Static holds require a sinusoidal lap, depth calibration, or a static grid"
+                    "Static holds require a sinusoidal lap, timed calibration, or a static grid"
                 )
             if (
                 not math.isfinite(static_hold_seconds)
@@ -216,13 +234,19 @@ class SmoothPursuitTask(BaseTask):
             case "random":
                 self._post_process_after_concat = False
                 self._motion_fn = self.generate_random
-            case "static_grid":
+            case "static_grid" | "uniform_raster":
                 self._post_process_after_concat = False
                 self._motion_fn = None
             case _:
                 raise ValueError(f"Unsupported motion type: {motion_type}")
 
         self._object_id = object_id
+        if len(marker_to_led_m) != 3 or not all(math.isfinite(x) for x in marker_to_led_m):
+            raise ValueError("marker_to_led_m must be three finite meters in OptiTrack coordinates")
+        self._gaze_geometry = {"marker_description": marker_description, "object": object_id,
+            "arm": robot_name, "marker_to_led_m": list(marker_to_led_m),
+            "offset_frame": "optitrack", "world_from_optitrack_translation_m": OPTITRACK_ORIGIN_M,
+            "world_from_optitrack_rpy_rad": WORLD_FROM_OPTITRACK_RPY}
         self._robot_name = robot_name
         self._motion_type = motion_type
         self._motion_kwargs = motion_kwargs
@@ -447,6 +471,18 @@ class SmoothPursuitTask(BaseTask):
             for position in points
         ]
 
+    def _raster_targets(self, center_pose):
+        center = center_pose if isinstance(center_pose, PoseStamped) else pose_stamped_msg(**center_pose)
+        if center.header.frame_id != "world":
+            raise ValueError("The uniform raster uses the world frame")
+        times, offsets = raster_samples()
+        p = center.pose.position
+        return center, times, [
+            pose_stamped_msg(
+                frame_id="world", position=position, orientation=center.pose.orientation
+            ) for position in offsets + [p.x, p.y, p.z]
+        ]
+
     def _retime_pursuit(self, trajectory: RobotTrajectory) -> RobotTrajectory:
         if self._corner_speed_fraction is not None:
             return self._ease_sinusoid_corners(trajectory)
@@ -607,6 +643,7 @@ class SmoothPursuitTask(BaseTask):
         """Plan every hold transition in the loaded scene before reveal."""
         start = pursuit[len(pursuit) - 1]
         plan = []
+        lin_options = _RASTER_LIN_OPTIONS if self._motion_type == "uniform_raster" else {}
         for number, goal in enumerate(self._static_targets(center), start=1):
             try:
                 move = await manipulator.plan(
@@ -617,6 +654,7 @@ class SmoothPursuitTask(BaseTask):
                     velocity_scaling_factor=self._velocity_scaling_factor,
                     acceleration_scaling_factor=0.10,
                     use_cache=False,
+                    **lin_options,
                 )
             except PlanningError as exc:
                 p = goal.pose.position
@@ -845,6 +883,7 @@ class SmoothPursuitTask(BaseTask):
         Eye tracking rewards are delivered by smooth_pursuit_and_reward().
         """
         self.log("Starting smooth pursuit task")
+        self.log("PURSUIT_GEOMETRY " + json.dumps(self._gaze_geometry, sort_keys=True))
 
         # Occlude smartglass before running
         await self.commander.occlude_smartglass()
@@ -876,6 +915,7 @@ class SmoothPursuitTask(BaseTask):
                 "acceleration_scaling_factor": 0.10,
                 "use_cache": False,
             }
+            raster_visible = False
             try:
                 await manipulator.plan_and_move(
                     goal="fetched",
@@ -886,11 +926,36 @@ class SmoothPursuitTask(BaseTask):
                     await self._run_timed_static_grid(manipulator, approach_options)
                     await self._return_fixture_to_fetched(manipulator, approach_options)
                     return
-                assert self._motion_fn is not None
+                raster = (
+                    self._raster_targets(**self._motion_kwargs)
+                    if self._motion_type == "uniform_raster" else None
+                )
                 for i in range(self._max_motion_generation_attempts):
-                    goals = self._motion_fn(**self._motion_kwargs)
-
+                    center_approach = None
                     try:
+                        if raster is not None:
+                            center, times, goals = raster
+                            # Seed the corner from the established center's IK branch.
+                            # No approach into the sweep until all motion and holds pass.
+                            center_approach = await manipulator.plan(
+                                goal=center, group_name=self._robot_name, **approach_options
+                            )
+                            entry = await manipulator.plan(
+                                goal=goals[0], group_name=self._robot_name,
+                                start_state=center_approach[len(center_approach) - 1],
+                                # The LED is hidden; the entry need not be straight.
+                                **approach_options,
+                            )
+                            trajectory = await plan_gaze_raster(
+                                self.commander._moveit, entry[len(entry) - 1], self._robot_name,
+                                times, goals,
+                            )
+                            start_trajectory = entry
+                            self.log(f"Validated full gaze raster ({trajectory.duration:.2f}s)")
+                            break
+
+                        assert self._motion_fn is not None
+                        goals = self._motion_fn(**self._motion_kwargs)
                         # Plan to first waypoint using default planning pipeline
                         start_trajectory = await manipulator.plan(
                             goal=goals[0],
@@ -953,16 +1018,19 @@ class SmoothPursuitTask(BaseTask):
                 trajectory = self._retime_pursuit(trajectory)
                 static_plan = (
                     await self._plan_static_block(
-                        manipulator, goals[0], trajectory
+                        manipulator, raster[0] if raster is not None else goals[0], trajectory
                     )
                     if self._static_hold_seconds is not None
                     else None
                 )
 
                 # Move to first waypoint
+                if center_approach is not None:
+                    await manipulator.move(center_approach)
                 await manipulator.move(start_trajectory)
 
                 # Make stimulus visible to subject
+                raster_visible = raster is not None
                 await self.commander.reveal_smartglass()
 
                 async with asyncio.TaskGroup() as tg:
@@ -1002,9 +1070,14 @@ class SmoothPursuitTask(BaseTask):
                     # Leave the glass transparent and start the first move.
                     await self._execute_static_block(manipulator, static_plan)
                 await self.commander.occlude_smartglass()
+                raster_visible = False
                 await self._return_fixture_to_fetched(manipulator, approach_options)
             finally:
-                if len(modified_collisions) > 0:
-                    self.commander._moveit.disallow_collision(
-                        *zip(*modified_collisions)
-                    )
+                try:
+                    if raster_visible:
+                        await self.commander.occlude_smartglass()
+                finally:
+                    if len(modified_collisions) > 0:
+                        self.commander._moveit.disallow_collision(
+                            *zip(*modified_collisions)
+                        )

@@ -187,7 +187,7 @@ per-topic CSV queues and a shared image/video worker pool. CSV schemas are
 learned into compact spools and materialized without rereading the bag. Direct
 video mode demosaics frames into resumable H.264 Matroska segments and writes an
 exact nanosecond timestamp sidecar for every frame; the source MCAP remains the
-lossless scientific record.
+archival record of the recorded messages (camera JPEGs may already be lossy).
 
 Exports support destination free-space checks, storage-plugin inference and
 reindexing, topic inclusion/exclusion, atomic outputs, restartable video
@@ -195,6 +195,12 @@ segments, manifests with expected/success/failure counts, NVIDIA encoding in an
 offline-only Compose profile, and CPU `libx264` fallback. The exporter never
 launches or commands the robots. See the `tabletop_unbag` README for the full
 CLI and format tradeoffs.
+
+**Current retry policy:** restartability above describes the historical worker,
+not the supported daily launcher. `tt-export` always reserves a fresh output
+and scratch folder; it never resumes a partially populated destination. Bundled
+FLIR video outputs are also not resumed by the native worker. See
+[Offline session export](offline-export.md) for evidence checks and retry steps.
 
 ## Validation performed
 

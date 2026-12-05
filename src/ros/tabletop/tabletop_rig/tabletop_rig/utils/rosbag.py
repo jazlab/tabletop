@@ -1,4 +1,4 @@
-"""Convert ROS2 bag files to pandas DataFrames and CSV files.
+"""Deprecated legacy DataFrame helpers; use tt-export for scientific export.
 
 This module provides utilities for extracting data from ROS2 bag files in
 MCAP format and converting them to pandas DataFrames for analysis. It handles
@@ -7,15 +7,7 @@ recursive message flattening and supports filtering by topic.
 The module was adapted from Open Source Robotics Foundation code and
 contributions by Michal Sojka.
 
-Typical usage:
-    # Convert a single bag directory
-    dfs = rosbag_to_dfs("/path/to/bag", topics=["/joint_states"])
-
-    # Convert all bags in a session and save as CSV
-    dfs = rosbag_session_to_dfs("/path/to/session", save=True)
-
-    # Command line usage
-    python -m tabletop_rig.utils.rosbag -d /path/to/session --topics /joint_states
+These helpers do not validate recorded schemas. The CLI is retired.
 """
 
 
@@ -37,6 +29,7 @@ Typical usage:
 import glob
 import logging
 import os
+import warnings
 from collections.abc import Generator, Iterable
 from typing import Any, Literal, Optional
 
@@ -428,6 +421,12 @@ def rosbag_to_dfs(
         messages for that topic.
     """
 
+    warnings.warn(
+        "Deprecated rosbag_to_dfs: no schema or split validation. Use tt-export "
+        "or tabletop_unbag; do not use this converter for scientific exports.",
+        FutureWarning,
+        stacklevel=2,
+    )
     reader = rosbag2_py.SequentialReader()
     storage_options = rosbag2_py.StorageOptions(uri=bag_dir, storage_id="mcap")
     converter_options = rosbag2_py.ConverterOptions("", "cdr")
@@ -565,117 +564,12 @@ def rosbag_session_to_dfs(
 
 
 def main() -> None:
-    """Command-line interface for converting ROS2 bags to CSV files.
-
-    Parses command-line arguments and converts bags in the specified session
-    directory (or all directories in ROS_BAG_DIR) to CSV files.
-
-    Command-line Arguments:
-        -d, --session-dir: Path to session directory. If not provided,
-            converts all session directories found in ROS_BAG_DIR.
-        --topics: Whitelist of topics to include.
-        --exclude-topics: Topics to exclude (default: /rosout, /parameter_events).
-        -f, --force: Force overwrite of existing CSV files.
-    """
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        description="Convert ROS2 bag files to CSV format."
-    )
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument(
-        "-d",
-        "--session-dir",
-        type=str,
-        default=os.path.join(os.environ["ROS_BAG_DIR"], "latest"),
-        help="Path to the session bag directory. Default: $ROS_BAG_DIR/latest",
-    )
-    group.add_argument(
-        "-a",
-        "--all-sessions",
-        action="store_true",
-        default=False,
-        help="Convert all session directories in $ROS_BAG_DIR",
-    )
-    parser.add_argument("--topics", type=str, nargs="*")
-    parser.add_argument(
-        "--exclude-topics",
-        type=str,
-        nargs="*",
-        # default=["/rosout", "/parameter_events"],
-        default=[],
-        help="Topics to exclude",
-    )
-    parser.add_argument(
-        "--image",
-        action="store_true",
-        help="Convert image data",
-    )
-    parser.add_argument(
-        "-f",
-        "--force",
-        action="store_true",
-        help="Force overwrite existing CSV files",
-    )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="Increase logging verbosity",
-    )
-    parser.add_argument(
-        "--debug",
-        action="store_true",
-        help="Open debugpy port",
-    )
-    args = parser.parse_args()
-
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(levelname)s - %(message)s",
+    raise SystemExit(
+        "rosbag_to_csv is retired. Run tt-export SESSION, or ros2 run "
+        "tabletop_unbag unbag BAG -o NEW_DIRECTORY."
     )
 
-    if args.debug:
-        import debugpy
 
-        print("Debug mode enabled")
-        debugpy.listen(1300)
-        print("Waiting for debugger to attach")
-        debugpy.wait_for_client()
-        print("Debugger attached")
-
-    if args.all_sessions:
-        session_dirs = glob.glob(os.path.join(os.environ["ROS_BAG_DIR"], "*"))
-        if not session_dirs:
-            raise ValueError(
-                f"No session directories found in ROS_BAG_DIR ({os.environ['ROS_BAG_DIR']})"
-            )
-    else:
-        session_dirs = [args.session_dir]
-
-    session_dirs = set(
-        [os.path.realpath(d) for d in session_dirs if os.path.isdir(d)]
-    )
-
-    for session_dir in session_dirs:
-        csv_files = glob.glob(os.path.join(session_dir, "*.csv"))
-        if csv_files and not args.force:
-            logger.warning(f"{session_dir} already converted, skipping...")
-            continue
-
-        try:
-            rosbag_session_to_dfs(
-                session_dir=session_dir,
-                topics=args.topics,
-                exclude_topics=args.exclude_topics,
-                convert_images=args.image,
-                save=True,
-            )
-        except Exception as e:
-            logger.error(f"Error converting {session_dir}: {e}")
-            continue
-
-        print("-" * 80)
 
 
 if __name__ == "__main__":

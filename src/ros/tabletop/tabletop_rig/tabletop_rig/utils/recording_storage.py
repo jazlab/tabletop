@@ -81,7 +81,7 @@ def recorder_qos_profiles(profiles: dict, *, nas: bool) -> dict:
         # Reader-local, bounded queues: no publisher backpressure and no raw
         # acquisition-buffer or robot-controller changes. Four seconds at 120 Hz.
         for topic, profile in profiles.items():
-            if "/image_raw" in topic:
+            if topic.endswith("/archive_frame") or "/image_raw" in topic:
                 profile.update(
                     history="keep_last", depth=512, reliability="best_effort"
                 )

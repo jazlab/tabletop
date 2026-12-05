@@ -1,4 +1,4 @@
-"""High-level calibration orchestrator for gaze estimation.
+"""Deprecated legacy calibration. Use gaze.pursuit_alignment and gaze.pupil_corrected.
 
 This module provides the main entry point for calibrating gaze estimation
 models. It orchestrates the full pipeline from raw ROS bag data to a
@@ -30,7 +30,7 @@ from typing import Any, cast
 import yaml
 
 from tabletop_py.gaze.preprocess import preprocess_data
-from tabletop_py.gaze.target_marker import TCP_CSV, TCP_TOPIC
+from tabletop_py.gaze.target_marker import TCP_CSV
 from tabletop_py.gaze.train import train_and_evaluate
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,7 @@ def main(args=None):
         level=logging.INFO, format="%(levelname)s - %(message)s"
     )
 
+    logger.warning("Deprecated legacy pipeline; use tt-gaze-align-pursuit and tt-gaze-fit-pupil for new studies.")
     parser = argparse.ArgumentParser(
         description="Calibrate the gaze estimation model"
     )
@@ -90,7 +91,7 @@ def main(args=None):
         "-f",
         "--force",
         action="store_true",
-        help="Force rerun all steps, even if already converted or preprocessed",
+        help="Recompute calibration using the existing exported CSVs (never reconvert a bag)",
     )
     parser.add_argument(
         "--visualize",
@@ -123,22 +124,11 @@ def main(args=None):
             os.path.join(args.session_dir, TCP_CSV)
         )
 
-    if args.force or not already_converted:
-        try:
-            from tabletop_rig.utils.rosbag import rosbag_session_to_dfs
-        except ImportError:
-            if not already_converted:
-                raise ValueError(
-                    "tabletop_rig.utils.rosbag does not seem to be installed and the session "
-                    "bags have not yet been converted to CSV files, you are probably "
-                    "not in the docker container and should consider entering it in order "
-                    "to convert the session bags to CSV files"
-                )
-        else:
-            topics = ["/eyelink/sample", "/eyelink/sample_array", "/markers"]
-            if args.marker_idx is None:
-                topics.append(TCP_TOPIC)
-            rosbag_session_to_dfs(args.session_dir, topics=topics)
+    if not already_converted:
+        raise ValueError(
+            "Required gaze/marker CSVs are missing. Export the bag with tt-export "
+            "or tabletop_unbag, then pass the exported CSV directory to calibration."
+        )
 
     # Never train from a cached file whose marker selection or time limits may
     # have come from a different invocation. Keep the exported source CSVs.

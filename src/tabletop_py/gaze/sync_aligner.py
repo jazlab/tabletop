@@ -1,4 +1,7 @@
-"""Temporal synchronization between multiple data streams.
+"""Deprecated: not suitable for scientific alignment.
+
+The legacy path can discard the matched start index and export offset-only
+times even when it estimated drift. Do not use these CSVs as corrected clocks.
 
 This module provides tools for aligning timestamps between different
 data sources (e.g., EyeLink, OptiTrack, Arduino) by detecting matching
@@ -233,20 +236,6 @@ def align_secondary_csv(secondary_file, aligned_secondary_file, y_intercept):
     print(f"Aligned secondary CSV file saved at: {aligned_secondary_file}")
 
 
-# Example usage
-primary_file = "/Users/jack/Downloads/5_21_24_t1/Raw/5_21_24_t1_teensy.csv"
-secondary_file = (
-    "/Users/jack/Downloads/5_21_24_t1/Raw/5_21_24_t1_optitrack.csv"
-)
-aligned_secondary_file = "/Users/jack/Downloads/5_21_24_t1/Processed/5_21_24_t1_optitrack_aligned.csv"
-
-slope, intercept, rms_error, num_outliers = (
-    calculate_time_intervals_and_correlation(primary_file, secondary_file)
-)
-
-if intercept is not None:
-    align_secondary_csv(secondary_file, aligned_secondary_file, intercept)
-else:
-    print(
-        "Error: Unable to align the secondary CSV file due to missing y-intercept."
-    )
+if __name__ == "__main__":
+    raise SystemExit("Deprecated legacy aligner: ambiguous pairing and offset-only correction. "
+                     "Use the documented acquisition-specific workflow; no files were written.")

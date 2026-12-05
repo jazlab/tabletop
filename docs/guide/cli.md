@@ -120,8 +120,8 @@ standalone C++ exporter (built by `tt-build colcon`):
 ros2 run tabletop_unbag unbag /path/to/session/bag        # → <parent>/unbag/
 ```
 
-`unbag` supersedes the legacy Python `rosbag_to_csv` converter (whose
-`tt-launch` target was removed; it is slated for retirement). See
+Use [`tt-export`](offline-export.md) for verified session exports with fresh
+outputs and offline exposure groups. The legacy Python `rosbag_to_csv` CLI is retired. See
 [Usage → Converting recorded bags](../getting-started/usage.md#converting-recorded-bags),
 with the full option set in `src/ros/tabletop/tabletop_unbag/README.md`.
 
@@ -131,9 +131,8 @@ Installed as entry points (available after sourcing `setup.bash`):
 
 | Command | Description |
 | --- | --- |
-| `tt-gaze-calibrate` | Full gaze calibration pipeline |
-| `tt-gaze-preprocess` | Preprocess eye-tracking + marker data |
-| `tt-gaze-train` | Train the gaze estimation model |
-| `tt-gaze-predict` | Predict gaze on a new session |
+| `tt-gaze-align-pursuit` | Preferred: align pursuit training and static test data |
+| `tt-gaze-fit-pupil` | Preferred: fit pupil-corrected model and score held-out fixations |
+| `tt-gaze-calibrate`, `tt-gaze-preprocess`, `tt-gaze-train`, `tt-gaze-predict` | Deprecated legacy pipeline; not the recommended analysis |
 | `tt-gaze-visualize` | Visualize calibration data and predictions |
 | `tt-flic-scapy` | Flic button client using a raw scapy BLE sniffer |

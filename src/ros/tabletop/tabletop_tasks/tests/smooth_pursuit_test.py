@@ -14,6 +14,73 @@ from tabletop_rig.exceptions import PlanningError, PlanningPipelineError
 from tabletop_tasks.tasks import smooth_pursuit
 
 
+@pytest.mark.parametrize("reject", [False, True])
+def test_raster_preplans_before_reveal_and_keeps_original_static_center(monkeypatch, reject):
+    center = smooth_pursuit.pose_stamped_msg(position=[0.9525, 0.473, 0.53])
+    corner = smooth_pursuit.pose_stamped_msg(position=[0.8605, 0.383, 0.44])
+    center_plan, entry_plan = [object(), object()], [object(), object()]
+    raster_plan = MagicMock(duration=318.264)
+    static_plan = object()
+    arm = SimpleNamespace(
+        plan=AsyncMock(side_effect=[center_plan, entry_plan]),
+        plan_and_move=AsyncMock(), manually_attach_object=AsyncMock(), move=AsyncMock(),
+    )
+
+    @asynccontextmanager
+    async def context(_):
+        yield arm
+
+    async def never_finish():
+        await asyncio.Event().wait()
+
+    commander = SimpleNamespace(
+        get_logger=MagicMock(), _moveit=MagicMock(),
+        presentation_manipulation_context=context, validate_task_start_state=MagicMock(),
+        occlude_smartglass=AsyncMock(), reveal_smartglass=AsyncMock(),
+        smooth_pursuit_and_reward=never_finish,
+    )
+    task = smooth_pursuit.SmoothPursuitTask(
+        commander, motion_type="uniform_raster", motion_kwargs={}, num_repetitions=1,
+        object_id="smooth_pursuit_object", robot_name="right_manipulator",
+        static_hold_seconds=0.5, max_motion_generation_attempts=1,
+    )
+    task.log = MagicMock()
+    times, goals = [0.0, 318.264], [corner, corner]
+    monkeypatch.setattr(task, "_raster_targets", lambda: (center, times, goals))
+    planner = AsyncMock(
+        return_value=raster_plan,
+        side_effect=PlanningError("fixture in collision", "right_manipulator") if reject else None,
+    )
+    monkeypatch.setattr(smooth_pursuit, "plan_gaze_raster", planner)
+
+    async def plan_static(manipulator, stable_center, motion):
+        assert manipulator is arm and stable_center is center and motion is raster_plan
+        commander.reveal_smartglass.assert_not_awaited()
+        arm.move.assert_not_awaited()
+        return static_plan
+
+    monkeypatch.setattr(task, "_plan_static_block", plan_static)
+    monkeypatch.setattr(task, "_execute_static_block", execute_static := AsyncMock())
+    monkeypatch.setattr(smooth_pursuit, "asyncio", SimpleNamespace(
+        TaskGroup=asyncio.TaskGroup, wait=asyncio.wait, FIRST_COMPLETED=asyncio.FIRST_COMPLETED,
+        sleep=AsyncMock(),
+    ))
+    if reject:
+        with pytest.raises(RuntimeError, match="1 attempts"):
+            asyncio.run(task.run())
+        commander.reveal_smartglass.assert_not_awaited()
+        arm.move.assert_not_awaited()
+        execute_static.assert_not_awaited()
+        return
+    asyncio.run(task.run())
+    planner.assert_awaited_once_with(commander._moveit, entry_plan[-1], "right_manipulator", times, goals)
+    assert arm.move.await_args_list == [call(center_plan), call(entry_plan), call(raster_plan)]
+    execute_static.assert_awaited_once_with(arm, static_plan)
+    assert [c.args[0] for c in task.log.call_args_list if c.args[0].startswith("RASTER_")] == [
+        "RASTER_START", "RASTER_END"
+    ]
+
+
 @pytest.mark.parametrize("fixture_collision", [False, True])
 @pytest.mark.parametrize(
     "static_block, laps, tracking_ends_early",

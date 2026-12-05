@@ -16,6 +16,7 @@ from moveit_msgs.msg import MoveItErrorCodes
 from rclpy.exceptions import ParameterNotDeclaredException
 from std_srvs.srv import Trigger
 from tabletop_interfaces.msg import TaskEvent, TeensySensor
+from tabletop_rig import task_events
 from tabletop_rig.exceptions import (
     ExecutionInterruptedError,
     ExecutionPreventedError,
@@ -26,6 +27,7 @@ from tabletop_rig.exceptions import (
     PlanningError,
     PlanningPipelineError,
     RigExecutionSafetyError,
+    RigSafetyError,
     RobotStateCollisionError,
     URSafetyViolationError,
 )
@@ -44,6 +46,7 @@ from tabletop_rig.nodes.commander import (
     _wait_for_task_or_safety_fault,
     handle_interruptions,
 )
+from tabletop_rig.safety_stream import SafetyStreamDeadline
 from tabletop_tasks.tasks.base import BaseObjectInteractionTask
 from ur_dashboard_msgs.msg import SafetyMode
 
@@ -51,12 +54,16 @@ from ur_dashboard_msgs.msg import SafetyMode
 def _make_commander(*, simulate: bool) -> Commander:
     commander = object.__new__(Commander)
     commander._rig_safety_fault_lock = threading.Lock()
+    commander._robot_dispatch_lock = threading.Lock()
     commander._rig_safety_fault = None
     commander._rig_safety_monitor_armed = True
     commander._entered_context = True
     commander._exited_context = False
     commander._rig_safety_loop = None
     commander._rig_safety_event = None
+    commander._sensor_deadline = SafetyStreamDeadline(0.1)
+    commander._defer_startup_recovery = False
+    commander._sensor_watchdog_thread = None
     commander._operator_stop_lock = threading.Lock()
     commander._operator_stop_future = None
     commander._execution_shutdown_requested = threading.Event()
@@ -103,6 +110,125 @@ def test_operator_stop_uses_ctrl_c_cancellation_path_for_both_arms():
 
 
 class TestRigSafetyCallback:
+    def test_dispatch_inhibited_through_preflight_and_teardown(self):
+        commander = _make_commander(simulate=False)
+        d = commander._sensor_deadline
+        d.received(1, True)
+        d.arm(inhibited=True)
+        with pytest.raises(RigSafetyError, match="inhibited"):
+            with commander.guard_robot_dispatch():
+                pytest.fail("no controller/play/trajectory request in preflight")
+        seq = d.receipt_sequence()
+        d.received(2, True)
+        assert d.promote(seq, 1, 3)
+        with commander.guard_robot_dispatch():
+            pass
+        d.disarm()
+        with pytest.raises(RigSafetyError, match="inhibited"):
+            with commander.guard_robot_dispatch():
+                pytest.fail("no new dispatch during teardown")
+
+    def test_silence_during_motion_latches_without_another_callback(self):
+        commander = _make_commander(simulate=False)
+        now = [0.0]
+        commander._sensor_deadline = SafetyStreamDeadline(
+            0.1, clock=lambda: now[0]
+        )
+        commander._sensor_deadline.received()
+        commander._sensor_deadline.arm()
+        for context in commander._manipulation_contexts.values():
+            context._manipulator.executing = True
+            context.presentation_safety_required = False
+
+        # No more ROS messages, task polling, or motion requests.
+        watcher = threading.Thread(target=commander._watch_sensor_stream)
+        watcher.start()
+        now[0] = 0.1
+        watcher.join(timeout=2)
+        assert not watcher.is_alive()
+        with pytest.raises(
+            RigSafetyError, match="/teensy/sensor silent"
+        ) as fault:
+            commander.raise_if_rig_safety_faulted()
+        commander._teensy_sensor_callback(TeensySensor())
+        assert commander._get_rig_safety_fault() is fault.value
+        assert not commander._execution_shutdown_requested.is_set()
+        for context in commander._manipulation_contexts.values():
+            context._manipulator.stop_execution.assert_called_once_with()
+            context._ur.stop_program.assert_called_once_with(force=True)
+
+    def test_receipt_resuming_before_the_watchdog_wakes_cannot_hide_a_gap(
+        self,
+    ):
+        commander = _make_commander(simulate=False)
+        now = [0.0]
+        commander._sensor_deadline = SafetyStreamDeadline(
+            1, clock=lambda: now[0]
+        )
+        commander._sensor_deadline.received()
+        commander._sensor_deadline.arm()
+        now[0] = 1.01
+        commander._teensy_sensor_callback(TeensySensor())
+        assert commander.rig_safety_faulted
+
+    @pytest.mark.parametrize("inhibited", [False, True])
+    def test_missing_at_startup_prevents_dashboard_recovery(self, inhibited):
+        commander = _make_commander(simulate=False)
+        commander._defer_startup_recovery = inhibited
+        commander._entered_context = False
+        commander._rig_safety_monitor_armed = False
+        commander._teensy = AsyncMock()
+        commander.destroy_node = MagicMock()
+        for context in commander._manipulation_contexts.values():
+            context._ur.reset = AsyncMock()
+        with pytest.raises(RigSafetyError, match="no /teensy/sensor sample"):
+            asyncio.run(commander.__aenter__())
+        for context in commander._manipulation_contexts.values():
+            context._ur.reset.assert_not_awaited()
+            context._ur.stop_program.assert_called_once_with(force=True)
+        commander.destroy_node.assert_called_once_with()
+
+    def test_operator_stop_during_preflight_cannot_enable_controllers(self):
+        commander = _make_commander(simulate=False)
+        commander._defer_startup_recovery = True
+        commander._sensor_deadline.received(1, True)
+        commander._sensor_deadline.arm(inhibited=True)
+        commander.get_clock = MagicMock()
+        commander._recover_startup_controllers = AsyncMock()
+        commander._execution_shutdown_requested.set()
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(commander.finish_task_preflight())
+        assert commander._sensor_deadline.dispatch_status() == (None, False)
+        commander._recover_startup_controllers.assert_not_awaited()
+
+    def test_precommand_gate_latches_even_before_watchdog_wakes(self):
+        commander = _make_commander(simulate=False)
+        now = [0.0]
+        commander._sensor_deadline = SafetyStreamDeadline(
+            1.0, clock=lambda: now[0]
+        )
+        commander._sensor_deadline.received()
+        commander._sensor_deadline.arm()
+        context = _make_laser_context(ready_side_effect=True)
+        context._rig_safety_fault_getter = commander._get_rig_safety_fault
+        context._raise_if_rig_safety_faulted = (
+            commander.raise_if_rig_safety_faulted
+        )
+        context._manipulator.presentation_region_active = False
+        command = AsyncMock()
+
+        @handle_interruptions
+        async def motion(self):
+            await command()
+
+        now[0] = 2
+        with pytest.raises(RigSafetyError, match="/teensy/sensor silent"):
+            asyncio.run(motion(context))
+        command.assert_not_awaited()
+        with pytest.raises(RigSafetyError):
+            with commander.guard_robot_dispatch():
+                pytest.fail("must not submit a goal or replay a program")
+
     def test_normal_mode_does_nothing(self):
         commander = _make_commander(simulate=False)
         commander._ur_safety_mode_callback(
@@ -125,7 +251,7 @@ class TestRigSafetyCallback:
         assert exc_info.value.safety_mode == "VIOLATION"
         for context in commander._manipulation_contexts.values():
             context._manipulator.stop_execution.assert_called_once_with()
-            context._ur.stop_program.assert_called_once_with()
+            context._ur.stop_program.assert_called_once_with(force=True)
 
         # Repeated status messages must not flood stop requests or replace the
         # original arm/mode that caused the session abort.
@@ -135,7 +261,7 @@ class TestRigSafetyCallback:
         assert commander._get_rig_safety_fault() is exc_info.value
         for context in commander._manipulation_contexts.values():
             context._manipulator.stop_execution.assert_called_once_with()
-            context._ur.stop_program.assert_called_once_with()
+            context._ur.stop_program.assert_called_once_with(force=True)
 
     def test_mock_violation_cancels_execution_without_dashboard_stop(self):
         commander = _make_commander(simulate=True)
@@ -562,7 +688,7 @@ def test_protective_stop_stops_both_real_arms_and_latches():
     assert exc_info.value.safety_mode == "PROTECTIVE_STOP"
     for context in commander._manipulation_contexts.values():
         context._manipulator.stop_execution.assert_called_once_with()
-        context._ur.stop_program.assert_called_once_with()
+        context._ur.stop_program.assert_called_once_with(force=True)
 
 
 def test_real_execution_failure_stops_rig_and_latches():
@@ -578,7 +704,7 @@ def test_real_execution_failure_stops_rig_and_latches():
     assert commander._get_rig_safety_fault() is fault
     for context in commander._manipulation_contexts.values():
         context._manipulator.stop_execution.assert_called_once_with()
-        context._ur.stop_program.assert_called_once_with()
+        context._ur.stop_program.assert_called_once_with(force=True)
 
 
 def test_task_start_state_gate_accepts_collision_free_arms():
@@ -1265,7 +1391,7 @@ def test_laser_generation_records_only_new_break_edges():
 
 
 def test_idle_context_observes_laser_edges_without_stopping_program():
-    commander = object.__new__(Commander)
+    commander = _make_commander(simulate=False)
     contexts = {
         name: _make_laser_context(ready_side_effect=True)
         for name in ("left_manipulator", "right_manipulator")
@@ -1291,7 +1417,7 @@ def test_idle_context_observes_laser_edges_without_stopping_program():
     [ManipulationState.FETCHED, ManipulationState.PRESENTED],
 )
 def test_laser_stops_active_presentation_region_motion(manipulation_state):
-    commander = object.__new__(Commander)
+    commander = _make_commander(simulate=False)
     context = _make_laser_context(ready_side_effect=True)
     context._manipulator.manipulation_state = manipulation_state
     context._manipulator.presentation_region_active = True
@@ -1309,7 +1435,7 @@ def test_laser_stops_active_presentation_region_motion(manipulation_state):
 
 
 def test_laser_does_not_stop_fetched_motion_outside_presentation_region():
-    commander = object.__new__(Commander)
+    commander = _make_commander(simulate=False)
     context = _make_laser_context(ready_side_effect=True)
     context._manipulator.manipulation_state = ManipulationState.FETCHED
     context._manipulator.presentation_region_active = False
@@ -1371,7 +1497,7 @@ def test_smooth_pursuit_gate_covers_initial_reset_and_approach(monkeypatch):
 
 
 def test_one_hundred_simulated_presentation_interruptions_recover():
-    commander = object.__new__(Commander)
+    commander = _make_commander(simulate=True)
     context = _make_laser_context(ready_side_effect=True)
     context._manipulator.presentation_region_active = True
     commander._manipulation_contexts = {"right_manipulator": context}
@@ -1916,7 +2042,8 @@ def _planning_trial_exit(message, *, reached_presentation=False):
 
 def test_trial_planning_failure_restarts_same_trial_immediately_once():
     task = object.__new__(_MinimalObjectTask)
-    feedback = object()
+    task._commander = MagicMock()
+    feedback = SimpleNamespace(timeout=False)
     task._run_one_trial_attempt = AsyncMock(
         side_effect=[_planning_trial_exit("first"), feedback]
     )
@@ -1924,10 +2051,17 @@ def test_trial_planning_failure_restarts_same_trial_immediately_once():
     task.log = MagicMock()
     spec = SimpleNamespace(
         trial_number=17,
+        group_name="left_manipulator",
         object_id="small_object_11",
     )
 
     assert asyncio.run(task._run_one_trial(spec)) is feedback
+    assert [
+        c.args[0] for c in task._commander.publish_task_event.call_args_list
+    ] == [
+        task_events.TRIAL_ATTEMPT_RETRYING,
+        task_events.TRIAL_COMPLETED,
+    ]
     assert task._run_one_trial_attempt.await_count == 2
     assert all(
         call.args == (spec,)
@@ -1948,16 +2082,19 @@ def test_trial_restart_is_bounded_and_does_not_blacklist_object():
     task.log = MagicMock()
     spec = SimpleNamespace(
         trial_number=18,
+        group_name="left_manipulator",
         object_id="small_object_11",
     )
 
     assert asyncio.run(task._run_one_trial(spec)) is None
     assert task._run_one_trial_attempt.await_count == 2
-    task._commander.publish_task_event.assert_called_once()
-    assert (
-        task._commander.publish_task_event.call_args.args[0]
-        == TaskEvent.OBJECT_MISS
-    )
+    assert [
+        c.args[0] for c in task._commander.publish_task_event.call_args_list
+    ] == [
+        task_events.TRIAL_ATTEMPT_RETRYING,
+        TaskEvent.OBJECT_MISS,
+        task_events.TRIAL_FAILED,
+    ]
     assert any(
         "without blacklisting" in call.args[0]
         for call in task.log.call_args_list
@@ -1975,14 +2112,24 @@ def test_return_failure_after_presentation_is_not_an_object_miss():
     task._trial_lock = asyncio.Lock()
     task._commander = MagicMock()
     task.log = MagicMock()
-    spec = SimpleNamespace(trial_number=20, object_id="small_object_11")
+    spec = SimpleNamespace(
+        trial_number=20,
+        group_name="left_manipulator",
+        object_id="small_object_11",
+    )
 
     assert asyncio.run(task._run_one_trial(spec)) is None
-    task._commander.publish_task_event.assert_not_called()
+    assert [
+        c.args[0] for c in task._commander.publish_task_event.call_args_list
+    ] == [
+        task_events.TRIAL_ATTEMPT_RETRYING,
+        task_events.TRIAL_FAILED,
+    ]
 
 
 def test_nonplanning_trial_recovery_is_not_retried():
     task = object.__new__(_MinimalObjectTask)
+    task._commander = MagicMock()
     error = ExecutionInterruptedError(
         "controller error", group_name="left_manipulator"
     )
@@ -1993,7 +2140,94 @@ def test_nonplanning_trial_recovery_is_not_retried():
     )
     task._trial_lock = asyncio.Lock()
     task.log = MagicMock()
-    spec = SimpleNamespace(trial_number=19, object_id="small_object_11")
+    spec = SimpleNamespace(
+        trial_number=19,
+        group_name="left_manipulator",
+        object_id="small_object_11",
+    )
 
     assert asyncio.run(task._run_one_trial(spec)) is None
     task._run_one_trial_attempt.assert_awaited_once_with(spec)
+
+
+@pytest.mark.parametrize(
+    ("failure", "terminal"),
+    [
+        (RuntimeError("pre-reveal error"), task_events.TRIAL_FAILED),
+        (asyncio.CancelledError(), task_events.TRIAL_CANCELLED),
+    ],
+)
+def test_trial_records_one_terminal_even_when_aborted(failure, terminal):
+    task = object.__new__(_MinimalObjectTask)
+    task._commander = MagicMock(rig_safety_faulted=False)
+    task._run_one_trial_attempt = AsyncMock(side_effect=failure)
+    spec = SimpleNamespace(
+        trial_number=3, group_name="left_manipulator", object_id="o"
+    )
+    with pytest.raises(type(failure)):
+        asyncio.run(task._run_one_trial(spec))
+    task._commander.publish_task_event.assert_called_once_with(
+        terminal, trial_number=3, group_name="left_manipulator", object_id="o"
+    )
+
+
+@pytest.mark.parametrize(
+    ("phase", "terminal"),
+    [
+        ("before_reveal", task_events.TRIAL_FAILED),
+        ("during_reveal", task_events.TRIAL_CANCELLED),
+        ("normal", task_events.TRIAL_COMPLETED),
+        ("no_response", task_events.TRIAL_TIMED_OUT),
+    ],
+)
+def test_pose_arrival_reveal_command_and_terminal_are_independent(
+    phase, terminal
+):
+    task = object.__new__(_MinimalObjectTask)
+    task._commander = MagicMock(rig_safety_faulted=False)
+    task._trial_lock = asyncio.Lock()
+    manipulator = AsyncMock()
+    manipulator.current_manipulation_id = None
+    task._commander.manipulation_context.return_value.__aenter__.return_value = manipulator
+    task._commander.reveal_smartglass = AsyncMock()
+    task._occlude_and_lock = AsyncMock()
+    spec = SimpleNamespace(
+        trial_number=5,
+        group_name="left_manipulator",
+        object_id="o",
+        object_pose=object(),
+    )
+
+    async def behavior(spec, _manipulator):
+        if phase == "before_reveal":
+            raise RuntimeError("could not prepare stimulus")
+        if phase == "during_reveal":
+            task.commander.reveal_smartglass.side_effect = (
+                asyncio.CancelledError
+            )
+        await task._command_reveal(spec)
+        return SimpleNamespace(timeout=phase == "no_response")
+
+    task.run_trial = behavior
+    if phase in ("before_reveal", "during_reveal"):
+        with pytest.raises(
+            RuntimeError
+            if phase == "before_reveal"
+            else asyncio.CancelledError
+        ):
+            asyncio.run(task._run_one_trial(spec))
+    else:
+        asyncio.run(task._run_one_trial(spec))
+    events = task.commander.publish_task_event.call_args_list
+    expected = [TaskEvent.TRIAL_PRESENTED]
+    if phase != "before_reveal":
+        expected.append(task_events.SMARTGLASS_REVEAL_COMMANDED)
+    if phase in ("normal", "no_response"):
+        expected.append(TaskEvent.TRIAL_DEPRESENTING)
+    assert [call.args[0] for call in events] == [*expected, terminal]
+    assert all(
+        call.kwargs
+        == dict(trial_number=5, group_name="left_manipulator", object_id="o")
+        for call in events
+    )
+    assert not task._trial_lock.locked()

@@ -9,6 +9,7 @@ import pytest
 from gaze_depth_sweep_test import kwargs
 from moveit_msgs.msg import RobotTrajectory
 from scipy.integrate import cumulative_trapezoid
+from scipy.spatial.transform import Rotation
 from tabletop_tasks.tasks import smooth_pursuit
 from tabletop_tasks.tasks.gaze_corner_timing import pursuit_turn_clock
 from trajectory_msgs.msg import JointTrajectoryPoint
@@ -53,6 +54,60 @@ def test_preset_only_changes_pursuit_timing_and_planning_budget():
     assert eased.pop("max_motion_generation_attempts") == 40
     assert original.pop("max_motion_generation_attempts") == 20
     assert eased == original
+
+
+def test_raised_preset_keeps_geometry_and_timing_except_height_and_yaw():
+    base_name = "smooth_pursuit_sin_static_forward_five_gentle_turns"
+    original = kwargs(base_name)
+    raised = kwargs(f"{base_name}_up_six")
+    offset = np.array([0.0, 0.0, 0.1524])
+    yaw_offset = 0.35
+
+    base_pose = original["motion_kwargs"]["center_pose"]
+    raised_geometry = deepcopy(raised)
+    raised_pose = raised_geometry["motion_kwargs"]["center_pose"]
+    np.testing.assert_allclose(
+        np.asarray(raised_pose["position"]) - base_pose["position"], offset,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        np.asarray(raised_pose["rpy"]) - base_pose["rpy"], [0.0, 0.0, yaw_offset],
+        atol=1e-12,
+    )
+    raised_pose["position"] = base_pose["position"]
+    raised_pose["rpy"] = base_pose["rpy"]
+    assert raised_geometry == original
+
+    def positions(poses):
+        return np.array(
+            [[p.pose.position.x, p.pose.position.y, p.pose.position.z] for p in poses]
+        )
+
+    def rotations(poses):
+        return Rotation.from_quat(
+            [[q.x, q.y, q.z, q.w] for q in (p.pose.orientation for p in poses)]
+        )
+
+    def geometry(cfg):
+        task = smooth_pursuit.SmoothPursuitTask(
+            SimpleNamespace(get_logger=MagicMock()), **cfg
+        )
+        task.log = MagicMock()
+        sweep = task.generate_sin(**cfg["motion_kwargs"])
+        return sweep, task._static_targets(sweep[0])
+
+    for count, low, high in zip((801, 27), geometry(original), geometry(raised)):
+        assert len(low) == len(high) == count
+        np.testing.assert_allclose(
+            positions(high), positions(low) + offset, rtol=0.0, atol=1e-12
+        )
+        assert [p.header.frame_id for p in high] == [p.header.frame_id for p in low]
+        world_rotation = rotations(high) * rotations(low).inv()
+        np.testing.assert_allclose(
+            world_rotation.as_rotvec(),
+            np.broadcast_to([0.0, 0.0, yaw_offset], (count, 3)),
+            atol=1e-12,
+        )
 
 
 def test_retimed_message_preserves_waypoints_and_checks_limits(monkeypatch):

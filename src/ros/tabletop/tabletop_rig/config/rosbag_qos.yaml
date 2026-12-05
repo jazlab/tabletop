@@ -1,96 +1,25 @@
-# Recorder-side DDS history. Large compressed images use a bounded,
-# best-effort queue so a delayed reader cannot build an unbounded reliable
-# backlog. Metadata remains reliable because it is small and important.
-"/cam_sync/left_front_top_cam/image_raw/compressed": &camera_image
+# Bounded archive reader; stop checks use native FrameIDs to detect loss.
+"/cam_sync/left_front_top_cam/archive_frame": &camera_image
   history: keep_last
   depth: 32
   reliability: best_effort
   durability: volatile
+"/cam_sync/left_back_top_cam/archive_frame": *camera_image
+"/cam_sync/left_bottom_cam/archive_frame": *camera_image
+"/cam_sync/right_front_top_cam/archive_frame": *camera_image
+"/cam_sync/right_back_top_cam/archive_frame": *camera_image
+"/cam_sync/right_bottom_cam/archive_frame": *camera_image
 
-"/cam_sync/left_back_top_cam/image_raw/compressed": *camera_image
-"/cam_sync/left_bottom_cam/image_raw/compressed": *camera_image
-"/cam_sync/right_front_top_cam/image_raw/compressed": *camera_image
-"/cam_sync/right_back_top_cam/image_raw/compressed": *camera_image
-"/cam_sync/right_bottom_cam/image_raw/compressed": *camera_image
-
-"/cam_sync/left_front_top_cam/image_raw_unmatched/compressed": *camera_image
-"/cam_sync/left_back_top_cam/image_raw_unmatched/compressed": *camera_image
-"/cam_sync/left_bottom_cam/image_raw_unmatched/compressed": *camera_image
-"/cam_sync/right_front_top_cam/image_raw_unmatched/compressed": *camera_image
-"/cam_sync/right_back_top_cam/image_raw_unmatched/compressed": *camera_image
-"/cam_sync/right_bottom_cam/image_raw_unmatched/compressed": *camera_image
-
-"/cam_sync/left_front_top_cam/meta":
+"/cam_sync/left_front_top_cam/archive_drop": &camera_drop
   history: keep_last
   depth: 512
   reliability: reliable
   durability: volatile
-
-"/cam_sync/left_back_top_cam/meta":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/left_bottom_cam/meta":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/right_front_top_cam/meta":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/right_back_top_cam/meta":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/right_bottom_cam/meta":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/left_front_top_cam/meta_unmatched":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/left_back_top_cam/meta_unmatched":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/left_bottom_cam/meta_unmatched":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/right_front_top_cam/meta_unmatched":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/right_back_top_cam/meta_unmatched":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
-
-"/cam_sync/right_bottom_cam/meta_unmatched":
-  history: keep_last
-  depth: 512
-  reliability: reliable
-  durability: volatile
+"/cam_sync/left_back_top_cam/archive_drop": *camera_drop
+"/cam_sync/left_bottom_cam/archive_drop": *camera_drop
+"/cam_sync/right_front_top_cam/archive_drop": *camera_drop
+"/cam_sync/right_back_top_cam/archive_drop": *camera_drop
+"/cam_sync/right_bottom_cam/archive_drop": *camera_drop
 
 "/teensy/sensor":
   history: keep_last
@@ -115,6 +44,18 @@
   depth: 1000
   reliability: reliable
   durability: volatile
+
+"/optitrack/frame_identity":
+  history: keep_last
+  depth: 512
+  reliability: reliable
+  durability: volatile
+
+"/tf_static":
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: transient_local
 
 "/rigid_bodies":
   history: keep_last

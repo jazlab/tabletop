@@ -104,7 +104,7 @@ class ForagingTask(BaseObjectInteractionTask):
     # Trial Phases
     ############################################################
 
-    async def stimulus(self):
+    async def stimulus(self, trial_spec: TrialSpec):
         """Reveal the stimulus to the subject.
 
         Reveals the smartglass to make the object visible, then waits
@@ -112,7 +112,7 @@ class ForagingTask(BaseObjectInteractionTask):
         phase where the subject views the object.
         """
         self.log("Stimulus phase")
-        await self.commander.reveal_smartglass()
+        await self._command_reveal(trial_spec)
         await asyncio.sleep(self.stimulus_duration)
 
     async def delay(self, occlude: bool):
@@ -179,7 +179,7 @@ class ForagingTask(BaseObjectInteractionTask):
             self.log("Response timeout")
             return TrialFeedback(reaction_time=None, timeout=True)
 
-    async def reveal(self):
+    async def reveal(self, trial_spec: TrialSpec):
         """Reveal the object after a correct response.
 
         Shows the object again after reward delivery, allowing the
@@ -187,7 +187,7 @@ class ForagingTask(BaseObjectInteractionTask):
         non-timeout trials.
         """
         self.log("Reveal phase")
-        await self.commander.reveal_smartglass()
+        await self._command_reveal(trial_spec, reward=True)
         await asyncio.sleep(self.reveal_duration)
 
     async def run_trial(
@@ -215,12 +215,12 @@ class ForagingTask(BaseObjectInteractionTask):
         self.log(f"Foraging task trial spec: {trial_spec}")
 
         # Execute trial phases in sequence
-        await self.stimulus()
+        await self.stimulus(trial_spec)
         await self.delay(trial_spec.occlude)
         feedback = await self.response(trial_spec.object_id, trial_spec.arm)
 
         # Only reveal on successful (non-timeout) trials
         if not feedback.timeout and self.reveal_duration > 0:
-            await self.reveal()
+            await self.reveal(trial_spec)
 
         return feedback

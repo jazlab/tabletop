@@ -138,6 +138,34 @@ stops the affected UR external-control program once; the 100 Hz sensor stream
 cannot repeatedly flood the stop service. Fetch and return motions that are
 confirmed to be outside the presentation region are unaffected.
 
+During task startup, Commander blocks outgoing robot commands (including UR
+dashboard recovery) while it checks poses, recorder readiness and cached
+object paths. In this phase only, a Teensy receipt gap of **one second** is
+fatal. After preflight it rechecks the pose when applicable and requires a
+new, clear sample **generated after preflight** with source and receipt ages
+below the motion deadline. A buffered old sample cannot release the robots.
+Only then does it switch to the 100 ms deadline and start controller recovery.
+Recorded trials still require this launch's combined recorder pass and a
+live EyeLink subscription. A missing stream, stale report or operator stop
+does not release a trial.
+
+Loss of the sensor stream is different from a reported beam break. Commander
+waits for a fresh `/teensy/sensor` sample **before** startup dashboard recovery.
+From handoff through recovery and all task motion, a gap of `teensy_interface.safe_to_execute.max_sensor_delay`
+(0.1 s by default), measured from receipt on the host's monotonic clock,
+latches a fatal session fault **for both arms, in every region**. A watchdog
+independent of ROS callbacks and the task loop cancels controller goals and
+requests both real UR programs to stop. Resumed traffic does not authorize a
+retry. Inspect the stream and the robots before explicitly restarting
+Commander. A stop request is not proof of a physical stop.
+
+Firmware qualifies a continuously broken level at a sensor tick using one
+interrupt-protected snapshot of the onset, state, and current microsecond
+counter. An unqualified pulse cannot change the published last-break time.
+An onset across counter rollover uses unsigned elapsed time; once qualified,
+a held break stays broken until a clear edge. Qualification timing and beam
+polarity have not changed.
+
 Recovery now follows this sequence:
 
 1. lock the arms and wait until all configured safety conditions are

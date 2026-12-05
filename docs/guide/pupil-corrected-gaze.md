@@ -27,4 +27,13 @@ docker restart tabletop-rviz-left-back
 docker exec -it -e FASTDDS_BUILTIN_TRANSPORTS=UDPv4 tabletop-eyelink bash -lc 'source /opt/ros/jazzy/setup.bash && source /tabletop/install/setup.bash && exec /tabletop/.venv.container/bin/python -m tabletop_rig.nodes.gaze_preview --model /tabletop/saved_weights/pupil-corrected.npz --seconds 120'
 ```
 
-Open workspace 2 and look between known targets. The orange sphere on `/gaze_preview/point` is the latest valid predicted point, not a measured fixation. The preview uses a separate EyeLink scratch capture; it does not command robots. Stop with Ctrl+C before starting any experiment. Missing binocular data should make the point disappear, not freeze at an old location. Never use a raw sample-topic subscription as an idle diagnostic: the EyeLink node starts recording when a sample subscriber connects.
+Open workspace 2 and look between known targets. The orange sphere on `/gaze_preview/point` is the latest valid predicted point, not a measured fixation. The preview uses live samples and does not command either robot or own the session EDF. Stop it with Ctrl+C before an experiment. Missing binocular data should make the point disappear, not freeze at an old location. Only the session recorder explicitly starts/stops EDF capture; subscriber changes can start link streaming, not a new session file.
+
+New pursuit sessions log `PURSUIT_GEOMETRY` on `/rosout` and record the
+actual static ROS transforms on `/tf_static`. Set `marker_description`
+and `marker_to_led_m` in the pursuit task's kwargs if the fixture changes.
+The alignment uses the recorded offset by default (or the documented legacy
+offset when no geometry was recorded); an explicit CLI offset overrides it.
+The NPZ includes the applied transform, fitted tool offset and the selected
+marker's array slot at each original marker timestamp (`-1` means unknown).
+A loose reflective marker has no persistent physical serial number in NatNet.

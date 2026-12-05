@@ -47,6 +47,7 @@
 #include <atomic.h>
 
 #include "core_pins.h"
+#include "laser_qualification.h"
 #include "rmw/qos_profiles.h"
 #include "rmw_microxrcedds_c/config.h"
 #include "rmw_microros/time_sync.h"
@@ -407,7 +408,7 @@ builtin_interfaces__msg__Time sync_pulse_last_time_off;
 //      for that sensor's debounce delay; while bouncing it holds the previous
 //      level, so it never samples mid-bounce.
 //
-//   2. Onset timestamp (safety laser, button) -- see process_onset(). The prior
+//   2. Button onset timestamp -- see process_onset(). The prior
 //      design tried to reject bounce edges in the ISR by testing the timer-owned
 //      *_state_stable, which is stale between ticks: any edge a debounce-delay
 //      after the previous one re-latched, so it was correct only when the
@@ -420,11 +421,9 @@ builtin_interfaces__msg__Time sync_pulse_last_time_off;
 //      re-arming additionally requires the quiet test. This is correct regardless
 //      of how the bounce duration compares to the tick period.
 
-// OnsetSensor: per-sensor state for the two inputs that publish an activation
-// timestamp (safety-laser break, button press). It bundles the ISR/timer-shared
-// latches with the timer-owned publish cache so the ISR and process_onset() stay
-// trivial. Every field is <= 4 aligned bytes, so plain accesses are atomic on the
-// Cortex-M7; the volatile members are the ones an ISR touches.
+// Button onset latch and timer-owned epoch cache. The laser instead uses
+// LaserQualification: the same interrupt-protected sample determines both
+// its continuously-broken state and its published onset.
 struct OnsetSensor
 {
   volatile uint32_t last_bounce_us;  // micros() of the most recent edge (any)
@@ -435,13 +434,8 @@ struct OnsetSensor
   bool epoch_dirty;                  // recompute onset_ns on the next tick
 };
 
-// safety_laser_event: SAFETY_LASER_STATE_PIN onset (beam newly broken)
-OnsetSensor safety_laser_event;
-// Raw safety-laser state captured by the CHANGE ISR. broken_since_us is reset
-// on every transition into the broken level, so qualification measures one
-// uninterrupted break rather than time since an earlier glitch.
-volatile bool safety_laser_raw_broken;
-volatile uint32_t safety_laser_broken_since_us;
+LaserQualification safety_laser;
+int64_t laser_onset_epoch_ns = 0;  // timer-private, stable between onsets
 // button_event: BUTTON_STATE_PIN onset (button newly pressed)
 OnsetSensor button_event;
 
@@ -694,14 +688,7 @@ static void safety_laser_broken_isr()
 {
   uint32_t now_us = micros();
   bool broken = digitalReadFast(SAFETY_LASER_STATE_PIN) == SAFETY_LASER_BROKEN_STATE;
-  safety_laser_raw_broken = broken;
-  if (broken)
-  {
-    safety_laser_broken_since_us = now_us;
-    safety_laser_event.event_us = now_us;
-    safety_laser_event.event_pending = true;
-  }
-  safety_laser_event.last_bounce_us = now_us;
+  safety_laser.edge(broken, now_us);
 }
 // left_arm_locked_isr: CHANGE ISR for LEFT_ARM_LOCK_STATE_PIN. Only the most
 // recent edge time is needed -- the arm-lock boolean is derived from the
@@ -794,32 +781,22 @@ static inline void set_solenoid(bool activate)
 // Timer callback for publishing the sensor message
 // Reads and debounces all sensor inputs (snapshotting the ISR-latched micros()
 // timestamps with interrupts disabled), populates sensor_msg, and publishes it
-// on ~/sensor. The interval since the previous tick (now_mono_ns -
-// last_call_time) is used to widen the "is_X_broken/locked" window so a
-// transition that resolves between timer ticks is still caught. All time math
+// on ~/sensor. Laser qualification requires a sustained level at a tick;
+// this is not a capture of every pulse entirely between ticks. All time math
 // is done in the steady (monotonic) clock domain; the ISR-latched micros()
 // values are converted to monotonic-ns / ROS-epoch-ns here, outside any ISR.
 void sensor_timer_callback(rcl_timer_t* timer, int64_t last_call_time)
 {
   if (timer != NULL)
   {
-    // Sample the clocks once, outside the critical section. now_us is the raw
-    // monotonic micros() used for the debounce/window math; now_mono_ns and
-    // now_epoch_ns are a matched (steady, ROS-epoch) pair used only to convert
-    // the published event timestamps from monotonic to epoch time. None of
-    // these is safe to call inside an ISR, but here we are in the main executor
-    // thread, so it is fine to read them before disabling interrupts.
-    uint32_t now_us = micros();
-    int64_t now_mono_ns = monotonic_nanos();
-    int64_t now_epoch_ns = rmw_uros_epoch_nanos();
-
-    // Snapshot the ISR-owned laser qualification state atomically. Elapsed-time
-    // subtraction remains wrap-safe across micros() rollover.
+    // No ISR can replace the onset between sampling "now", qualifying its
+    // level and selecting the timestamp. A later edge belongs to the next tick.
     noInterrupts();
-    uint32_t safety_laser_break_started_us = safety_laser_broken_since_us;
-    bool safety_laser_broken_raw = safety_laser_raw_broken;
+    const uint32_t now_us = micros();
+    const LaserSample laser = safety_laser.sample(now_us, SAFETY_LASER_BREAK_QUALIFICATION_US);
     interrupts();
-    uint32_t us_safety_laser_broken = now_us - safety_laser_break_started_us;
+    const int64_t now_mono_ns = monotonic_nanos();
+    const int64_t now_epoch_ns = rmw_uros_epoch_nanos();
 #if !BUTTON_SHARES_LEFT_ARM_LOCK_PIN
     uint32_t us_since_left_arm_bounced = now_us - left_arm_last_bounce_us;
 #endif
@@ -850,9 +827,7 @@ void sensor_timer_callback(rcl_timer_t* timer, int64_t last_call_time)
     // elapsed-time math stays in the wrap-safe micros() domain.
     RCLC_UNUSED(last_call_time);
     const uint32_t window_us = SENSOR_PERIOD_MS * 1000UL;
-    bool safety_laser_break_qualified =
-        safety_laser_broken_raw && (us_safety_laser_broken >= SAFETY_LASER_BREAK_QUALIFICATION_US);
-    sensor_msg.is_safety_laser_broken = safety_laser_break_qualified;
+    sensor_msg.is_safety_laser_broken = laser.broken;
 #if BUTTON_SHARES_LEFT_ARM_LOCK_PIN
     sensor_msg.is_left_arm_locked = false;
 #else
@@ -871,13 +846,11 @@ void sensor_timer_callback(rcl_timer_t* timer, int64_t last_call_time)
     sensor_msg.is_button_pressed = false;
 #endif
 
-    // Onset timestamps (safety-laser break, button press): drain each capture/
-    // lock-out latch and publish its compute-once, cached onset time (byte-
-    // identical between events). The laser onset is gated on the same sustained
-    // break qualification as the published unsafe state.
-    NS_TO_ROS_TIME(sensor_msg.safety_laser_last_time_broken,
-                   process_onset(&safety_laser_event, safety_laser_break_qualified,
-                                 SAFETY_LASER_BREAK_QUALIFICATION_US, now_us, now_mono_ns, now_epoch_ns));
+    // Never re-read the live laser latch here: a new ISR edge can already
+    // have occurred since the state selected for this message.
+    if (laser.update_epoch)
+      laser_onset_epoch_ns = onset_us_to_epoch_ns(laser.onset_us, now_us, now_mono_ns, now_epoch_ns);
+    NS_TO_ROS_TIME(sensor_msg.safety_laser_last_time_broken, laser_onset_epoch_ns);
 #if BUTTON_INPUT_ENABLED
     NS_TO_ROS_TIME(sensor_msg.button_last_time_pressed,
                    process_onset(&button_event, button_level == BUTTON_PRESSED_STATE, BUTTON_DEBOUNCE_DELAY_US, now_us,
@@ -1370,13 +1343,8 @@ void reset_state()
   // window in an inconsistent state until the pin was toggled once -- the
   // suspected cause of the spurious first-trial "safety laser broken" report.
   //
-  // The bounce/onset latches hold raw micros() and are seeded to the current
-  // micros() so "time since last bounce" starts near zero (i.e. "just settled")
-  // rather than at a stale value, and the onset latches start un-armed
-  // (event_pending=false). Note this errs to the fail-safe side for the laser: it
-  // may read broken for at most one sensor tick after a reset, which is the safe
-  // direction (motion stays gated) and is absorbed by the host-side
-  // required-safe-time gate.
+  // Seed latches on raw micros(). Laser qualification starts a new window
+  // when its CHANGE interrupt becomes active after session initialization.
   //
   // The published onset timestamps cannot be computed here: reset_state runs
   // BEFORE the micro-ROS time sync (see init_client's ordering), so the epoch
@@ -1386,13 +1354,7 @@ void reset_state()
   // a real onset occurs the published timestamp is therefore the reset instant.
   noInterrupts();
   uint32_t now_us = micros();
-  safety_laser_event.last_bounce_us = now_us;
-  safety_laser_event.event_us = now_us;
-  safety_laser_event.event_pending = false;
-  safety_laser_event.confirmed_event_us = now_us;
-  safety_laser_event.epoch_dirty = true;
-  safety_laser_raw_broken = digitalReadFast(SAFETY_LASER_STATE_PIN) == SAFETY_LASER_BROKEN_STATE;
-  safety_laser_broken_since_us = now_us;
+  safety_laser.reset(digitalReadFast(SAFETY_LASER_STATE_PIN) == SAFETY_LASER_BROKEN_STATE, now_us);
   button_event.last_bounce_us = now_us;
   button_event.event_us = now_us;
   button_event.event_pending = false;
@@ -1520,7 +1482,11 @@ bool init_client()
   LOG("Safety laser qualification: %d ms", SAFETY_LASER_BREAK_QUALIFICATION_MS);
 
   // Attach interrupt service routines
+  noInterrupts();
   attachInterrupt(digitalPinToInterrupt(SAFETY_LASER_STATE_PIN), safety_laser_broken_isr, SAFETY_LASER_ISR_TRIGGER);
+  // The pin may have changed during agent discovery, while the ISR was detached.
+  safety_laser.begin_observation(digitalReadFast(SAFETY_LASER_STATE_PIN) == SAFETY_LASER_BROKEN_STATE, micros());
+  interrupts();
 #if !BUTTON_SHARES_LEFT_ARM_LOCK_PIN
   attachInterrupt(digitalPinToInterrupt(LEFT_ARM_LOCK_STATE_PIN), left_arm_locked_isr, LEFT_ARM_ISR_TRIGGER);
 #endif

@@ -99,6 +99,10 @@ from tabletop_rig.interfaces.sound import SoundInterface
 from tabletop_rig.interfaces.teensy import TeensyInterface
 from tabletop_rig.interfaces.ur import URInterface
 from tabletop_rig.nodes.base import BaseNode
+from tabletop_rig.safety_stream import (
+    INHIBITED_STARTUP_SECONDS,
+    SafetyStreamDeadline,
+)
 
 _FATAL_UR_SAFETY_MODES = {
     getattr(SafetyMode, name): name
@@ -214,6 +218,7 @@ def handle_interruptions(coro_fn):
             _raise_if_execution_shutdown_requested(self)
             if self._safe_to_execute_condition():
                 return
+            self._raise_if_rig_safety_faulted()
             assert self.presentation_safety_required
             self.log(
                 f"Not safe to execute {phase} '{coro_fn.__name__}'. "
@@ -314,6 +319,7 @@ def handle_interruptions(coro_fn):
                 ):
                     ready = await self._ur.is_ready()
                     if not ready:
+                        _raise_if_execution_shutdown_requested(self)
                         self.log(
                             f"Dashboard not ready during interrupting handling "
                             f"while running '{coro_fn.__name__}'. Resetting UR "
@@ -535,6 +541,7 @@ class ManipulationContextManager(BaseInterface):
                 severity="WARN",
             )
             if not await self._ur.is_ready():
+                _raise_if_execution_shutdown_requested(self)
                 await self._ur.reset()
 
             controller_ready = await self._ur.is_ready()
@@ -789,6 +796,7 @@ class ManipulationContextManager(BaseInterface):
                     await self._teensy.set_smartglass(reveal=False)
 
                 if not self._safe_to_execute_condition():
+                    self._raise_if_rig_safety_faulted()
                     assert self.presentation_safety_required
                     self.log(
                         "Not safe to execute during manipulation context reset. "
@@ -801,6 +809,7 @@ class ManipulationContextManager(BaseInterface):
 
                 ready = await self._ur.is_ready()
                 if not ready:
+                    _raise_if_execution_shutdown_requested(self)
                     self.log(
                         "Dashboard not ready during manipulation context reset. "
                         "Resetting UR interface for before retrying",
@@ -1033,6 +1042,12 @@ class Commander(BaseNode):
         self._operator_stop_lock = threading.Lock()
         self._operator_stop_future: concurrent.futures.Future | None = None
         self._execution_shutdown_requested = threading.Event()
+        self._robot_dispatch_lock = threading.Lock()
+        self._sensor_deadline = SafetyStreamDeadline(
+            self.param("teensy_interface.safe_to_execute.max_sensor_delay")
+        )
+        self._defer_startup_recovery = False
+        self._sensor_watchdog_thread: threading.Thread | None = None
 
         self._sound = SoundInterface(self, "sound_interface")
         self._teensy = TeensyInterface(
@@ -1138,17 +1153,62 @@ class Commander(BaseNode):
         """Identifier shared by all events from the active task session."""
         return self._task_session_id
 
+    @contextmanager
+    def guard_robot_dispatch(self):
+        """Serialize the synchronous wire send against fatal and operator stops.
+
+        No service/goal acknowledgement or controller stop runs under this
+        lock. A request that wins the race is in flight and will be stopped;
+        a request that loses cannot be submitted.
+        """
+        with self._robot_dispatch_lock:
+            if self._rig_safety_fault is not None:
+                raise self._rig_safety_fault
+            failure, enabled = self._sensor_deadline.dispatch_status()
+            if failure is None:
+                if self._execution_shutdown_requested.is_set():
+                    raise asyncio.CancelledError(
+                        "Intentional task shutdown requested"
+                    )
+                if not enabled:
+                    raise RigSafetyError(
+                        "Robot dispatch inhibited until startup handoff"
+                    )
+                yield
+                return
+        raise self._latch_sensor_failure(failure)
+
     def _get_rig_safety_fault(self) -> RigSafetyError | None:
+        # Also check on the submitting thread: a command between periodic
+        # watchdog checks must not use the last apparently clear reading.
+        if failure := self._sensor_deadline.failure():
+            return self._latch_sensor_failure(failure)
         with self._rig_safety_fault_lock:
             return self._rig_safety_fault
 
-    def _latch_rig_safety_fault(self, fault: RigSafetyError) -> RigSafetyError:
+    def _watch_sensor_stream(self) -> None:
+        # Independent of incoming ROS messages, ROS time, and the experiment
+        # event loop (which can be occupied by planning).
+        if failure := self._sensor_deadline.watch():
+            self._latch_sensor_failure(failure)
+
+    def _latch_sensor_failure(self, failure: str) -> RigSafetyError:
+        # Stream deadline arms before startup dashboard recovery. UR safety
+        # mode changes during that recovery retain their separate arming rule.
+        return self._latch_rig_safety_fault(
+            RigSafetyError(f"Teensy safety stream failure: {failure}"),
+            stream_armed=True,
+        )
+
+    def _latch_rig_safety_fault(
+        self, fault: RigSafetyError, *, stream_armed: bool = False
+    ) -> RigSafetyError:
         """Latch one fatal fault and immediately stop both robot programs."""
-        with self._rig_safety_fault_lock:
-            if not self._rig_safety_monitor_armed:
-                return fault
+        with self._robot_dispatch_lock, self._rig_safety_fault_lock:
             if self._rig_safety_fault is not None:
                 return self._rig_safety_fault
+            if not self._rig_safety_monitor_armed and not stream_armed:
+                return fault
             self._rig_safety_fault = fault
             loop = self._rig_safety_loop
             event = self._rig_safety_event
@@ -1159,10 +1219,22 @@ class Commander(BaseNode):
             "Commander explicitly.",
             severity="ERROR",
         )
-        self.stop_all_execution()
-        for context in self._manipulation_contexts.values():
+        # A failed stop request on one arm must not skip the other arm,
+        # remaining stop channels, or cancellation of the task.
+        for name, context in self._manipulation_contexts.items():
+            stops = [context._manipulator.stop_execution]
             if not self.param("simulate"):
-                context._ur.stop_program()
+                stops.append(
+                    functools.partial(context._ur.stop_program, force=True)
+                )
+            for stop in stops:
+                try:
+                    stop()
+                except Exception as error:
+                    self.log(
+                        f"Stop request failed for {name}: {error!r}",
+                        severity="ERROR",
+                    )
 
         if loop is not None and event is not None:
             loop.call_soon_threadsafe(event.set)
@@ -1190,7 +1262,8 @@ class Commander(BaseNode):
         Safety fault handlers keep using stop_all_execution() directly: they
         must never be reclassified as an operator-requested cancellation.
         """
-        self._execution_shutdown_requested.set()
+        with self._robot_dispatch_lock:
+            self._execution_shutdown_requested.set()
         self.stop_all_execution()
 
     def _operator_stop_callback(
@@ -1339,6 +1412,13 @@ class Commander(BaseNode):
         Args:
             msg: Current sensor state from the Teensy.
         """
+        stamp = msg.header.stamp
+        if failure := self._sensor_deadline.received(
+            stamp.sec * 1_000_000_000 + stamp.nanosec,
+            not msg.is_safety_laser_broken,
+        ):
+            self._latch_sensor_failure(failure)
+            return
         # Record raw beam edges for every arm before deciding whether an
         # active trajectory needs to be stopped. This preserves breaks that
         # occur while a UR program is being restored and no trajectory is
@@ -1660,7 +1740,8 @@ class Commander(BaseNode):
     async def __aenter__(self) -> Self:
         """Enter the async context manager.
 
-        Initializes MoveIt and resets the commander to the idle state.
+        Start the sensor watchdog. For the task runner, defer controller
+        recovery until its explicitly motion-inhibited preflight is finished.
 
         Returns:
             The Commander instance.
@@ -1675,28 +1756,87 @@ class Commander(BaseNode):
 
         self._rig_safety_loop = asyncio.get_running_loop()
         self._rig_safety_event = asyncio.Event()
+
+        # DDS discovery may precede the first sample. Never enable dashboard
+        # recovery or a task based on a default-constructed sensor message.
         try:
-            async with asyncio.TaskGroup() as tg:
-                # Commander starts with the reference TTL disabled. run_tasks
-                # enables it only after every preflight check has passed.
-                tg.create_task(self._teensy.set_sync_pulses(enable=False))
-
-                tg.create_task(
-                    self._teensy.set_sync_pulse_solenoid(activate=True)
+            loop = asyncio.get_running_loop()
+            startup_deadline = loop.time() + max(
+                1.0, self._sensor_deadline.timeout
+            )
+            while (
+                not self._sensor_deadline.fresh()
+                and loop.time() < startup_deadline
+            ):
+                self.raise_if_rig_safety_faulted()
+                await asyncio.sleep(0.01)
+            self._sensor_deadline.arm(inhibited=self._defer_startup_recovery)
+            self.raise_if_rig_safety_faulted()
+            self._sensor_watchdog_thread = threading.Thread(
+                target=self._watch_sensor_stream,
+                name="teensy-safety-watchdog",
+                daemon=True,
+            )
+            self._sensor_watchdog_thread.start()
+            await self._teensy.set_sync_pulses(enable=False)
+            if self._defer_startup_recovery:
+                self.log(
+                    "Task preflight: robot dispatch inhibited; "
+                    f"sensor deadline {INHIBITED_STARTUP_SECONDS:.3f}s"
                 )
-
-                for context in self._manipulation_contexts.values():
-                    tg.create_task(context._ur.reset())
+            else:
+                await self._recover_startup_controllers()
+            self.raise_if_rig_safety_faulted()
         except BaseException:
-            self._rig_safety_loop = None
-            self._rig_safety_event = None
-            self.destroy_node()
+            await self.__aexit__(None, None, None)
             raise
-
         with self._rig_safety_fault_lock:
             self._rig_safety_monitor_armed = True
         self._entered_context = True
         return self
+
+    async def _recover_startup_controllers(self) -> None:
+        async def recover():
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(self._teensy.set_sync_pulse_solenoid(activate=True))
+                for context in self._manipulation_contexts.values():
+                    tg.create_task(context._ur.reset())
+
+        await _wait_for_task_or_safety_fault(
+            self, asyncio.create_task(recover())
+        )
+
+    async def finish_task_preflight(self) -> None:
+        """Release a prepared task only on a new safe sample, never by timeout."""
+        self.raise_if_rig_safety_faulted()
+        if not self._defer_startup_recovery:
+            return  # A direct caller already entered a strictly monitored context.
+        after_ns = self.get_clock().now().nanoseconds
+        after_seq = self._sensor_deadline.receipt_sequence()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + INHIBITED_STARTUP_SECONDS
+        while loop.time() < deadline:
+            self.raise_if_rig_safety_faulted()
+            if self._execution_shutdown_requested.is_set():
+                raise asyncio.CancelledError("Operator stopped task during preflight")
+            if self._teensy.safe_to_execute and self._sensor_deadline.promote(
+                after_seq, after_ns, self.get_clock().now().nanoseconds
+            ):
+                break
+            await asyncio.sleep(0.005)
+        else:
+            self.raise_if_rig_safety_faulted()
+            raise self._latch_sensor_failure(
+                "no fresh clear post-preflight sample within "
+                f"{INHIBITED_STARTUP_SECONDS:.3f}s"
+            )
+        self._defer_startup_recovery = False
+        self.log(
+            "Fresh post-preflight safety sample; motion deadline "
+            f"{self._sensor_deadline.timeout:.3f}s before controller recovery"
+        )
+        await self._recover_startup_controllers()
+        self.raise_if_rig_safety_faulted()
 
     async def __aexit__(
         self,
@@ -1718,6 +1858,9 @@ class Commander(BaseNode):
             True if a recoverable error was handled, False otherwise.
         """
         self.log("Exiting commander context manager")
+        self._sensor_deadline.disarm()
+        if self._sensor_watchdog_thread is not None:
+            self._sensor_watchdog_thread.join()
         with self._rig_safety_fault_lock:
             self._rig_safety_monitor_armed = False
         try:
@@ -1742,7 +1885,7 @@ class Commander(BaseNode):
 async def _wait_for_task_or_safety_fault(
     commander: Commander, task: asyncio.Task
 ) -> None:
-    """Run a Commander coroutine until it finishes or a UR fault occurs."""
+    """Run a Commander coroutine until it finishes or a rig fault occurs."""
     safety_task = asyncio.create_task(commander.wait_for_rig_safety_fault())
     try:
         done, _ = await asyncio.wait(
@@ -1755,7 +1898,9 @@ async def _wait_for_task_or_safety_fault(
                 await task
             except asyncio.CancelledError:
                 pass
-            await safety_task
+            finally:
+                # A separate cleanup error must not hide the fatal diagnosis.
+                await safety_task
 
         safety_task.cancel()
         try:
@@ -1763,6 +1908,7 @@ async def _wait_for_task_or_safety_fault(
         except asyncio.CancelledError:
             pass
         await task
+        commander.raise_if_rig_safety_faulted()
     except asyncio.CancelledError:
         # Stop controller goals before allowing task cancellation cleanup to
         # run. Awaiting the task here keeps that cleanup inside the live
@@ -1835,6 +1981,10 @@ async def asyncio_runner(
     loop.set_default_executor(tpe)
 
     try:
+        # Only a task that explicitly owns its preflight handoff can defer
+        # dashboard recovery. All other entry points retain strict startup.
+        if getattr(coro_fn, "inhibited_preflight", False) is True:
+            commander._defer_startup_recovery = True
         async with commander:
             task = asyncio.create_task(coro_fn(commander, config))
 

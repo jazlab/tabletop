@@ -253,7 +253,11 @@ def _load_cache(path: str) -> dict[str, Any]:
     if not os.path.exists(path):
         return {}
     with open(path) as f:
-        loaded = yaml.safe_load(f)
+        # The 25-object branch report is large. Use the safe LibYAML loader
+        # when available; preserve safe-loader semantics on other platforms.
+        loaded = yaml.load(
+            f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        )
     return loaded if isinstance(loaded, dict) else {}
 
 

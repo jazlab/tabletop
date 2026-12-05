@@ -56,6 +56,7 @@
 #include "tabletop_unbag/handlers/image_handler.hpp"
 #include "tabletop_unbag/handlers/video_handler.hpp"
 #include "tabletop_unbag/progress_bar.hpp"
+#include "tabletop_unbag/schema_preflight.hpp"
 
 namespace fs = std::filesystem;
 
@@ -148,6 +149,10 @@ const HandlerKind* choose_handler(const std::string& ros_type, const std::set<st
       }
       if (kind.name == VideoHandler::handler_name())
       {
+        if (ros_type == "flir_camera_msgs/msg/ArchiveFrame")
+        {
+          return nullptr;  // Never flatten a JPEG byte array to CSV.
+        }
         continue;
       }
       return nullptr;
@@ -433,6 +438,10 @@ void unbag(const std::string& bag_dir, const std::string& output_dir, const Unba
   {
     // No metadata.yaml: rebuild it with the reindexer so the bag is readable
     // again, then carry on with the storage id detected from the new metadata.
+    if (options.check_schemas_only)
+    {
+      throw std::runtime_error("Read-only preflight requires finalized metadata.yaml");
+    }
     reindex_and_detect_storage_id(bag_dir, options.storage_id);
   }
 
@@ -447,7 +456,10 @@ void unbag(const std::string& bag_dir, const std::string& output_dir, const Unba
     total_messages = metadata.message_count;
     for (const auto& topic : metadata.topics_with_message_count)
     {
-      topic_types[topic.topic_metadata.name] = topic.topic_metadata.type;
+      if (!topic_types.emplace(topic.topic_metadata.name, topic.topic_metadata.type).second)
+      {
+        throw std::runtime_error("Duplicate metadata topic: " + topic.topic_metadata.name);
+      }
       topic_counts[topic.topic_metadata.name] = topic.message_count;
     }
   }
@@ -501,6 +513,27 @@ void unbag(const std::string& bag_dir, const std::string& output_dir, const Unba
     enabled.insert(options.handlers.begin(), options.handlers.end());
   }
 
+  const auto selected_kind = [&](const std::string& type) -> const HandlerKind* {
+    if (options.handlers.empty() && type == "flir_camera_msgs/msg/ArchiveFrame")
+    {
+      return choose_handler(type, {VideoHandler::handler_name()});
+    }
+    return choose_handler(type, enabled);
+  };
+  if (storage_id != "mcap")
+  {
+    throw std::runtime_error("Schema-verified export requires MCAP storage");
+  }
+  const auto metadata = metadata_io.read_metadata(bag_dir);
+  verify_mcap_schemas(bag_dir, metadata, [&](const std::string& topic, const std::string& type) {
+    return is_selected(topic) && selected_kind(type) != nullptr;
+  });
+  if (options.check_schemas_only)
+  {
+    std::cout << "Verified selected MCAP schemas in every split\n";
+    return;
+  }
+
   // --- Build one handler instance per selected, handled topic. ---------------
   // Fail loudly if the output directory cannot be created -- otherwise the
   // handlers would all fail later with confusing per-file errors.
@@ -523,11 +556,11 @@ void unbag(const std::string& bag_dir, const std::string& output_dir, const Unba
   std::map<std::string, std::unique_ptr<MessageHandler>> handlers;
   for (const auto& [topic, type] : topic_types)
   {
-    if (!is_selected(topic))
+    if (!is_selected(topic) || (topic_counts.count(topic) && !topic_counts.at(topic)))
     {
       continue;
     }
-    const HandlerKind* kind = choose_handler(type, enabled);
+    const HandlerKind* kind = selected_kind(type);
     if (kind == nullptr)
     {
       if (options.verbose)

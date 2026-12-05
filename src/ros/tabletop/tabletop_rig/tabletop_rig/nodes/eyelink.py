@@ -158,12 +158,17 @@ class EyelinkRetrievalStats:
     published_samples: int = 0
     partial_batches: int = 0
     _last_tracker_time_ms: int | None = None
+    first_tracker_time_ms: int | None = None
+    expected_period_ms: int | None = None
 
     def observe_sample(
         self, tracker_time_ms: int, expected_period_ms: int
     ) -> int:
         """Record one tracker timestamp and return estimated skipped samples."""
         missing = 0
+        if self.samples == 0:
+            self.first_tracker_time_ms = tracker_time_ms
+            self.expected_period_ms = expected_period_ms
         if self._last_tracker_time_ms is not None:
             delta_ms = tracker_time_ms - self._last_tracker_time_ms
             if delta_ms <= 0:
@@ -818,7 +823,7 @@ class Eyelink(BaseNode):
         stats = None
         if self._last_retrieval_stats is not None:
             stats = asdict(self._last_retrieval_stats)
-            stats.pop("_last_tracker_time_ms", None)
+            stats["last_tracker_time_ms"] = stats.pop("_last_tracker_time_ms", None)
         report = {
             "status": "error" if error else "complete",
             "error": error,

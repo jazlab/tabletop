@@ -13,9 +13,12 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 from dotenv import dotenv_values
+
+from tabletop_py.utils.exposure_groups import export_groups
 
 LIVE_SERVICES = {
     "tabletop-ur",
@@ -24,7 +27,11 @@ LIVE_SERVICES = {
     "tabletop-optitrack",
     "tabletop-eyelink",
 }
-IMAGE_TYPES = {"sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage"}
+IMAGE_TYPES = {
+    "sensor_msgs/msg/Image",
+    "sensor_msgs/msg/CompressedImage",
+    "flir_camera_msgs/msg/ArchiveFrame",
+}
 CONTAINER = "tabletop-offline-export"
 
 
@@ -54,18 +61,26 @@ def read_metadata(bag: Path, skip_unmatched: bool):
     files = info.get("relative_file_paths", [])
     if not files:
         raise RuntimeError("Bag metadata contains no storage files.")
+    seen = set()
     for name in files:
         file = (bag / name).resolve(strict=True)
         if not file.is_relative_to(bag) or not file.is_file():
             raise RuntimeError(
                 "Storage files must remain inside the source bag."
             )
+        stat = file.stat()
+        identity = stat.st_dev, stat.st_ino
+        if identity in seen:
+            raise RuntimeError(f"Duplicate source split path or inode: {name}")
+        seen.add(identity)
     selected, excluded = {}, {}
     active_images = 0
     for item in info["topics_with_message_count"]:
         name = item["topic_metadata"]["name"]
         kind = item["topic_metadata"]["type"]
         count = item["message_count"]
+        if name in selected or name in excluded:
+            raise RuntimeError(f"Duplicate topic in bag metadata: {name}")
         unmatched = "/image_raw_unmatched" in name and kind in IMAGE_TYPES
         if unmatched and count and not skip_unmatched:
             raise RuntimeError(
@@ -164,12 +179,20 @@ def preflight(args) -> ExportPlan:
             "Provide a finalized session or bag directory with metadata.yaml."
         )
     session_root = bag.parent
-    output = (args.output or session_root / "export").resolve()
+    token = uuid4().hex
+    output = args.output or session_root / "export"
+    if args.output is None and os.path.lexists(output):
+        output = session_root / f"export-{token}"
+    if os.path.lexists(output):
+        raise RuntimeError(
+            "Output exists (not empty or previously reserved); choose a new --output."
+        )
+    output = output.resolve()
     scratch_root = (
         args.scratch_root or workspace / ".cache/export-scratch"
     ).resolve()
     identity = hashlib.sha256(str(bag).encode()).hexdigest()[:10]
-    scratch = scratch_root / f"{session_root.name}-{identity}"
+    scratch = scratch_root / f"{session_root.name}-{identity}-{token}"
     if output.is_relative_to(bag) or scratch.is_relative_to(bag):
         raise RuntimeError(
             "Output and scratch cannot be inside the source bag."
@@ -267,26 +290,11 @@ def preflight(args) -> ExportPlan:
         args.video_quality,
         args.jobs,
     )
-    if output.exists() and any(output.iterdir()):
-        marker = output / "export_provenance.json"
-        if not marker.is_file() or json.loads(
-            marker.read_text()
-        ) != provenance(plan):
-            raise RuntimeError(
-                "Output is not empty or has different provenance; choose another --output."
-            )
-        manifest = output / "export_manifest.json"
-        if manifest.exists():
-            previous = json.loads(manifest.read_text())
-            if previous.get("complete") and previous.get("total_failed") == 0:
-                validate_manifest(previous, selected)
-                raise RuntimeError(
-                    "Export already complete; validate/reuse it rather than re-exporting."
-                )
+    subprocess.run(docker_command(plan, check_only=True), check=True)
     return plan
 
 
-def docker_command(plan: ExportPlan) -> list[str]:
+def docker_command(plan: ExportPlan, check_only=False) -> list[str]:
     unbag = [
         "/tabletop/install/tabletop_unbag/lib/tabletop_unbag/unbag",
         "/input/bag",
@@ -308,13 +316,13 @@ def docker_command(plan: ExportPlan) -> list[str]:
     ]
     if plan.excluded:
         unbag += ["--exclude-topics", *sorted(plan.excluded)]
+    if check_only:
+        unbag += ["--check-schemas-only"]
     command = [
         "docker",
         "run",
         "--rm",
         "--init",
-        "--name",
-        CONTAINER,
         "--stop-signal",
         "SIGINT",
         "--user",
@@ -322,7 +330,9 @@ def docker_command(plan: ExportPlan) -> list[str]:
         "--network",
         "none",
     ]
-    if plan.codec == "h264_nvenc":
+    if not check_only:
+        command += ["--name", CONTAINER]
+    if not check_only and plan.codec == "h264_nvenc":
         command += [
             "--runtime",
             "nvidia",
@@ -331,12 +341,16 @@ def docker_command(plan: ExportPlan) -> list[str]:
             "-e",
             "NVIDIA_DRIVER_CAPABILITIES=video,compute,utility",
         ]
-    for source, target, readonly in [
+    mounts = [
         (plan.workspace, "/tabletop", True),
         (plan.bag, "/input/bag", True),
-        (plan.output, "/output", False),
-        (plan.scratch, "/scratch", False),
-    ]:
+    ]
+    if not check_only:
+        mounts += [
+            (plan.output, "/output", False),
+            (plan.scratch, "/scratch", False),
+        ]
+    for source, target, readonly in mounts:
         command += [
             "--mount",
             f"type=bind,src={source},dst={target}"
@@ -354,8 +368,8 @@ def docker_command(plan: ExportPlan) -> list[str]:
 
 
 def run_export(plan: ExportPlan) -> int:
-    plan.output.mkdir(parents=True, exist_ok=True)
-    plan.scratch.mkdir(parents=True, exist_ok=True)
+    plan.output.mkdir(parents=True, exist_ok=False)
+    plan.scratch.mkdir(parents=True, exist_ok=False)
     (plan.output / "export_provenance.json").write_text(
         json.dumps(provenance(plan), indent=2)
     )
@@ -408,12 +422,18 @@ def run_export(plan: ExportPlan) -> int:
                     )
         if code:
             raise RuntimeError(
-                f"Exporter exited {code}; retain partial outputs for resume. See {log_path}"
+                f"Exporter exited {code}; retain partial outputs for inspection. Retry in a fresh directory. See {log_path}"
             )
-        validate_manifest(
-            json.loads((plan.output / "export_manifest.json").read_text()),
-            plan.selected,
+        manifest = json.loads(
+            (plan.output / "export_manifest.json").read_text()
         )
+        validate_manifest(manifest, plan.selected)
+        groups = export_groups(plan.output, manifest)
+        if groups:
+            print(
+                f"FLIR exposure grouping: {groups['status']}. See exposure_group_report.json.",
+                flush=True,
+            )
         print(
             "Export counts verified. Original recordings remain; completed CSV scratch files are removed.",
             flush=True,
@@ -503,13 +523,13 @@ def main(argv=None) -> int:
     args = parser().parse_args(argv)
     try:
         plan = preflight(args)
-        print("Input (read-only):", plan.bag)
-        print("Output:", plan.output)
-        print("Scratch:", plan.scratch)
-        print(
-            f"Selected: {sum(plan.selected.values()):,}; intentionally omitted images: {sum(plan.excluded.values()):,}"
-        )
         if args.check:
+            print(
+                "Input (read-only):",
+                plan.bag,
+                "\nProposed output:",
+                plan.output,
+            )
             print("Preflight passed. Nothing was paused or exported.")
             return 0
         cache = plan.workspace / ".cache"
@@ -518,6 +538,17 @@ def main(argv=None) -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             # Recheck under the cross-session lock, before changing services.
             plan = preflight(args)
+            print(
+                "Input (read-only):",
+                plan.bag,
+                "\nOutput:",
+                plan.output,
+                "\nScratch:",
+                plan.scratch,
+            )
+            print(
+                f"Selected: {sum(plan.selected.values()):,}; intentionally omitted images: {sum(plan.excluded.values()):,}"
+            )
             return run_export(plan)
     except (
         OSError,

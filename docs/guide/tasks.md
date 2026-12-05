@@ -57,6 +57,8 @@ constructor. Available configs:
 | `smooth_pursuit_sin_static_forward.yaml` | SmoothPursuitTask | experimental: lap and 27 half-second holds shifted 6 in toward the subject; mock planning did not pass |
 | `smooth_pursuit_sin_static_forward_five.yaml` | SmoothPursuitTask | experimental: lap and 27 half-second holds shifted 5 in toward the subject; mock planning was not repeatable |
 | `smooth_pursuit_sin_static_forward_five_gentle_turns.yaml` | SmoothPursuitTask | **Preferred for collecting gaze training data:** five-inch-closer sinusoid with eased turns, then 27 held-out fixations |
+| `smooth_pursuit_sin_static_forward_five_gentle_turns_up_six.yaml` | SmoothPursuitTask | Experimental: the gentle-turn lap and all 27 fixations raised 6 in (15.24 cm), with a fixed 20° fixture yaw |
+| `smooth_pursuit_uniform_raster_forward_five.yaml` | SmoothPursuitTask | Experimental 318 s full-coverage raster in the five-inch-closer 20 cm box, then 27 held-out fixations |
 | `smooth_pursuit_sin_two_laps_static.yaml` | SmoothPursuitTask | one extended sinusoid (~5 minutes moving) that samples new positions in the second half, then one 27-point fixation block |
 | `smooth_pursuit_sin_two_laps_static_forward_five.yaml` | SmoothPursuitTask | ~5 continuous minutes at the five-inch-closer distance, then 27 half-second holds |
 | `smooth_pursuit_depth_sweep.yaml` | SmoothPursuitTask | one 150 s depth-balanced sweep followed by the same 27-point block |
@@ -140,6 +142,47 @@ seconds for the moving lap. Startup planning is capped at 40 attempts
 before the LED is revealed; this does not retry a lap after motion starts.
 Use `CORNER_EASE_START` and `CORNER_EASE_END` to identify the moving lap
 in the recorded task log.
+
+The `smooth_pursuit_sin_static_forward_five_gentle_turns_up_six` variant
+adds exactly 0.1524 m in rig-world +Z to both the moving sweep and the
+27-point static grid. Its commanded TCP center is
+`[0.9525, 0.473, 0.6824]` m. The fixture has a constant +0.35 rad
+(20.1°) world-yaw offset relative to the original; the original orientation
+made the raised sweep exceed wrist limits in the mock planner. Curve shape,
+speed and easing settings, and 500 ms holds are unchanged. The planner can
+produce different lap timing at the new height. The path to the center
+and the return to the original ceiling-facing pose are not translated.
+Check physical LED and fixture clearance without a participant before use.
+Use the marker-to-LED offset measured with the fixture at the new yaw when
+aligning the recording (`--marker-to-led-m`). The source preset can be
+selected without reinstalling the task configuration files:
+
+```bash
+source ./setup.bash
+tt-compose run --rm commander tt-launch tasks \
+  task:=/tabletop/src/ros/tabletop/tabletop_tasks/config/smooth_pursuit_sin_static_forward_five_gentle_turns_up_six \
+  robot_mode:=real rosbag:=true
+```
+
+### Full-coverage raster alternative
+
+`smooth_pursuit_uniform_raster_forward_five` visits all 1,000 2 cm cubes in
+the 20 cm box. It makes 100 sweeps, interleaved so nearly all reversals have
+4 cm of room, then presents the same 27 static grid coordinates for 500 ms
+each. The 318.26 s moving block does not include startup, the five-second
+baseline, static transitions, or the fixture return. The fixture holds a
+fixed 20° world-yaw offset relative to the preferred sinusoid to avoid a
+wrist singularity; the footprint of the cube is unchanged.
+Check the physical LED and fixture mounting without a participant first. If
+the LED-to-marker offset differs, pass the measured OptiTrack-frame offset
+to the alignment CLI with `--marker-to-led-m`.
+
+The task checks its loaded fixture and plans the opaque entry, complete
+timed sweep, and all static transitions before revealing the LED. If any
+segment fails planning, no acquisition begins. `RASTER_START` and
+`RASTER_END` identify the open path; the gaze alignment CLI uses those
+events rather than assuming it returns to where it started. This is an
+alternative protocol, not a replacement of the sinusoidal default.
 
 The extended five-inch preset continues the same sinusoid for about five
 minutes without restarting its phases halfway through. It keeps the same
@@ -231,6 +274,23 @@ unpresentation starts from its established pose. It does not read or score a
 response button.
 
 Launch it with `tt-launch tasks task:=invariant_affordance robot_mode:=mock`.
+
+For object-interaction trials, group `/tabletop/task_event` by session,
+trial number, arm, and object. `TRIAL_PRESENTED` (3) means *the requested
+presentation pose was reached*. Invariant-affordance still has to plan the
+occluded move before requesting a reveal; it can fail with the glass closed.
+Code 9 is **stimulus reveal commanded** (host intent, before the service
+call); legacy code 6 follows the invariant-affordance service response. Neither
+measures physical optical onset. Code 18 is a separate foraging reward reveal.
+
+Each logical object trial emits one terminal code: **10 completed**, **11
+failed**, **12 cancelled**, or **13 response timed out**. Code 17 marks an
+attempt that is being retried under the same trial number, not a terminal
+outcome. A fatal safety cancellation is classified as failed. At session
+level, 14 (completed), 15 (failed), or 16 (cancelled) precedes the legacy
+`TASK_ENDED` (2). Older or truncated recordings without a terminal outcome
+are **unknown**, never successful by inference. These are new values of the
+existing event-type field; the ROS message layout has not changed.
 
 ## Recording readiness at task startup
 

@@ -109,6 +109,7 @@ nav:
       - Offline Session Export: guide/offline-export.md
       - Tasks & Experiments: guide/tasks.md
       - Pupil-corrected gaze calibration: guide/pupil-corrected-gaze.md
+      - Capture and export integrity: guide/scientific-integrity.md
       - Manipulation Reliability: guide/manipulation-reliability.md
       - Peripheral Capture & Diagnostics: guide/peripheral-capture.md
       - I/O Check Dashboard: guide/io-dashboard.md

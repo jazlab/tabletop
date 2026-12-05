@@ -136,15 +136,18 @@ def _make_recorder(args: argparse.Namespace) -> Recorder:
                 ))
             )
 
+    # Give cumulative per-topic loss messages a session identity on /rosout.
+    session = os.path.basename(os.path.dirname(os.path.abspath(args.output)))
+    name = "rosbag2_recorder_" + re.sub(r"[^A-Za-z0-9_]", "_", session)
     recorder = Recorder(
         storage_options,
         record_options,
         args.log_level,
-        "rosbag2_recorder",
+        name,
     )
     if args.per_topic_loss_debug:
         # Keep global INFO; promote only rosbag2 for per-topic loss reports.
-        set_logger_level("rosbag2_recorder", LoggingSeverity.DEBUG)
+        set_logger_level(name, LoggingSeverity.DEBUG)
     return recorder
 
 
@@ -366,7 +369,7 @@ def _check_local_dds_hosts(args, timeout_sec: float = 10.0) -> dict:
     if "fastrtps" not in rclpy.get_rmw_implementation_identifier():
         return {"status": "NOT_APPLICABLE"}
     wanted = {"/joint_states", "/dynamic_joint_states", "/markers", "/teensy/sensor", "/eyelink/sample_array"}
-    wanted.update(topic for topic in args.topics if topic.startswith("/cam_sync/") and topic.endswith("/meta"))
+    wanted.update(topic for topic in args.topics if topic.startswith("/cam_sync/") and topic.endswith(("/archive_frame", "/meta")))
     wanted = wanted if args.all_topics else wanted.intersection(args.topics)
     context = Context()
     node = None

@@ -52,7 +52,7 @@ class CameraPreview(Node):
             )
         self._subscription = self.create_subscription(
             CompressedImage,
-            f"/cam_sync/{camera_name}/image_raw/compressed",
+            f"/cam_sync/{camera_name}/archive_preview",
             self._receive,
             qos_profile_sensor_data,
         )
@@ -100,30 +100,22 @@ class CameraPreview(Node):
         ):
             return
 
-        frame = cv2.imdecode(
-            np.frombuffer(message.data, dtype=np.uint8), cv2.IMREAD_UNCHANGED
+        self._last_publish_ns = (
+            now_ns  # Bound decoding even for an invalid feed.
         )
-        if frame is None:
-            self.get_logger().error(
-                f"Could not decode a frame from {self._camera_name}",
-                throttle_duration_sec=5.0,
-            )
-            return
         try:
-            preview = self._image_message(self._resize(frame), message.header)
+            frame = cv2.imdecode(
+                np.frombuffer(message.data, dtype=np.uint8),
+                cv2.IMREAD_UNCHANGED,
+            )
+            if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
+                raise ValueError("expected a decodable color archive JPEG")
+            reduced = self._resize(frame)
+            preview = self._image_message(
+                cv2.cvtColor(reduced, cv2.COLOR_BGR2GRAY), message.header
+            )
             if self._color_publisher is not None:
-                if frame.ndim == 2:
-                    # The synchronized driver publishes BayerRG8. Demosaic at
-                    # source resolution before scaling so the Bayer pattern is
-                    # not corrupted by interpolation.
-                    # The compressed Bayer payload decodes with red and blue
-                    # sites opposite OpenCV's RG conversion convention.
-                    color_frame = cv2.cvtColor(frame, cv2.COLOR_BAYER_BG2BGR)
-                else:
-                    color_frame = frame
-                color_preview = self._image_message(
-                    self._resize(color_frame), message.header
-                )
+                color_preview = self._image_message(reduced, message.header)
         except (ValueError, cv2.error) as error:
             self.get_logger().error(
                 f"Could not prepare a preview from {self._camera_name}: {error}",
@@ -133,7 +125,6 @@ class CameraPreview(Node):
         self._publisher.publish(preview)
         if self._color_publisher is not None:
             self._color_publisher.publish(color_preview)
-        self._last_publish_ns = now_ns
 
 
 def main(args=None) -> None:

@@ -349,7 +349,7 @@ image files:
 | Converter | Invocation | Notes |
 | --- | --- | --- |
 | `tabletop_unbag` (`unbag`) | `ros2 run tabletop_unbag unbag BAG_DIR` | Current tool. Standalone C++: no Python/pandas at runtime, multithreaded, streaming (bounded memory), resumable. CSV is byte-identical to the legacy Python output (one intentional difference: fixed-size primitive arrays are expanded to indexed columns). |
-| `tabletop_rig/utils/rosbag.py` (`rosbag_to_csv`) | `ros2 run tabletop_rig rosbag_to_csv` | **Legacy.** The Python version `unbag` was ported from; its `tt-launch` target was removed and it is slated for retirement (Wave 2 — gaze calibration to use `tabletop_unbag`; see `fix-plan.md`). |
+| `tabletop_rig/utils/rosbag.py` (`rosbag_to_csv`) | retired CLI | Legacy Python helpers are deprecated and do not validate recorded schemas. Use [`tt-export`](guide/offline-export.md); calibration consumes previously exported CSVs. |
 
 `unbag` routes each message type to a *handler* (CSV catch-all, image decode via
 cv_bridge), reading the CDR payload generically with

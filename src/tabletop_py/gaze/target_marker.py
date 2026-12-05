@@ -8,6 +8,11 @@ import pandas as pd
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
+from tabletop_py.gaze.rig_geometry import (
+    OPTITRACK_ORIGIN_M,
+    WORLD_FROM_OPTITRACK_RPY,
+)
+
 logger = logging.getLogger(__name__)
 
 TCP_TOPIC = "/right_tcp_pose_broadcaster/pose"
@@ -17,8 +22,8 @@ TCP_CSV = "right_tcp_pose_broadcaster_pose.csv"
 _WORLD_FROM_RIGHT_BASE = Rotation.from_euler("z", np.pi - 1.5707)
 _RIGHT_BASE_IN_WORLD = np.array([1.3462, 0.7227, 0.3085])
 # Matches the world -> optitrack static transform in optitrack.launch.py.
-_WORLD_FROM_OPTITRACK = Rotation.from_euler("xyz", [np.pi / 2, 0, np.pi / 2])
-_OPTITRACK_IN_WORLD = np.array([0.983, 0.623, 0.31])
+_WORLD_FROM_OPTITRACK = Rotation.from_euler("xyz", WORLD_FROM_OPTITRACK_RPY)
+_OPTITRACK_IN_WORLD = np.array(OPTITRACK_ORIGIN_M)
 
 
 def _stamp_ns(df: pd.DataFrame) -> np.ndarray:
@@ -58,6 +63,7 @@ def select_target_marker(
     max_tool_offset_m: float = 0.30,
     max_tcp_skew_sec: float = 0.020,
     fit_window_ns: tuple[int, int] | None = None,
+    provenance: dict | None = None,
 ) -> np.ndarray:
     """Return measured OptiTrack XYZ; leave unmatched/ambiguous rows as NaN.
 
@@ -196,6 +202,11 @@ def select_target_marker(
     if not unique.any():
         raise ValueError("No frames have a unique target marker")
     chosen_slots = within[unique].argmax(axis=1)
+    if provenance is not None:
+        identities = np.full(len(markers), -1, dtype=np.int32)
+        identities[rows[unique]] = np.asarray(slots)[chosen_slots]
+        provenance.update(marker_slot=identities, marker_stamp_ns=t,
+                          fitted_tool_offset_m=center.copy())
     result = np.full((len(markers), 3), np.nan)
     result[rows[unique]] = xyz[rows[unique], chosen_slots]
     logger.info(

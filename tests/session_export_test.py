@@ -1,6 +1,7 @@
 """Offline launcher tests; Docker, GPU, and all hardware commands are mocked."""
 
 import json
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -98,6 +99,22 @@ def test_metadata_totals_must_reconcile(bag):
     metadata["rosbag2_bagfile_information"]["message_count"] = 100
     (bag / "metadata.yaml").write_text(yaml.safe_dump(metadata))
     with pytest.raises(RuntimeError, match="reconcile"):
+        export.read_metadata(bag, True)
+
+
+@pytest.mark.parametrize("alias", ["repeat", "symlink", "hardlink"])
+def test_duplicate_split_rejected_even_under_alias(bag, alias):
+    p = bag / "metadata.yaml"
+    m = yaml.safe_load(p.read_text())
+    src = bag / "bag_0.mcap"
+    copy = src if alias == "repeat" else bag / "bag_1.mcap"
+    if alias == "symlink":
+        copy.symlink_to(src)
+    if alias == "hardlink":
+        os.link(src, copy)
+    m["rosbag2_bagfile_information"]["relative_file_paths"].append(copy.name)
+    p.write_text(yaml.safe_dump(m))
+    with pytest.raises(RuntimeError, match="Duplicate"):
         export.read_metadata(bag, True)
 
 
@@ -329,3 +346,35 @@ def test_unrelated_nonempty_output_is_not_overwritten(plan, monkeypatch):
     with pytest.raises(RuntimeError, match="not empty"):
         export.preflight(args)
     assert (plan.output / "keep.txt").read_text() == "user data"
+
+
+def test_default_retry_uses_fresh_output_and_scratch(plan, monkeypatch):
+    mock_preflight_commands(monkeypatch, [])
+    args = export.parser().parse_args(
+        [
+            str(plan.bag),
+            "--workspace",
+            str(plan.workspace),
+            "--skip-unmatched-images",
+        ]
+    )
+    first = export.preflight(args)
+    first.output.mkdir()
+    (first.output / "export_provenance.json").write_text(
+        json.dumps(export.provenance(first))
+    )
+    (first.output / "video.part").write_bytes(b"partial")
+    second = export.preflight(args)
+    assert first.output != second.output and first.scratch != second.scratch
+    assert not second.output.exists()
+    assert (first.output / "video.part").read_bytes() == b"partial"
+    with pytest.raises(FileExistsError):
+        export.run_export(first)
+
+
+def test_schema_only_worker_has_no_writable_bind_mounts_or_gpu(plan):
+    cmd = export.docker_command(plan, check_only=True)
+    assert "--check-schemas-only" in cmd[-1] and "--runtime" not in cmd
+    assert all(
+        s.endswith(",readonly") for s in cmd if s.startswith("type=bind")
+    )

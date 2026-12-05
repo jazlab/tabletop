@@ -50,7 +50,7 @@ def declare_arguments():
             "image_transport",
             default_value="compressed",
             choices=["raw", "compressed", "ffmpeg"],
-            description="Image transport to record for image topics",
+            description="Transport for optional legacy image topics; synchronized FLIR always records ArchiveFrame",
         ),
         DeclareLaunchArgument(
             "rosbag_sigterm_timeout",

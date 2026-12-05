@@ -10,6 +10,7 @@ from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import Twist
 from moveit_msgs.msg import RobotTrajectory
 from tabletop_interfaces.msg import TaskEvent
+from tabletop_rig import task_events
 from tabletop_rig.utils.ros import arrays_from_pose_msg, pose_stamped_msg
 from tabletop_tasks.tasks.invariant_affordance import (
     InvariantAffordanceTask,
@@ -330,8 +331,17 @@ def test_trial_phase_order_and_cues(monkeypatch) -> None:
 
     assert feedback.reaction_time is None
     assert feedback.timeout is None
-    assert calls[:8] == [
+    assert calls[:9] == [
         "plan",
+        (
+            "event",
+            task_events.SMARTGLASS_REVEAL_COMMANDED,
+            {
+                "trial_number": 7,
+                "group_name": "right_manipulator",
+                "object_id": "big_object_6",
+            },
+        ),
         "reveal",
         (
             "event",
@@ -491,3 +501,37 @@ def test_production_config_uses_only_the_two_selected_objects() -> None:
     assert task_kwargs["motion_velocity_scaling_factor"] == 0.75
     assert task_kwargs["motion_acceleration_scaling_factor"] == 1.0
     assert task_kwargs["max_motion_generation_attempts"] == 30
+
+
+def test_reduced_speed_config_only_uses_five_percent_motion_limits() -> None:
+    config_dir = Path(__file__).parents[1] / "config"
+    with (config_dir / "invariant_affordance.yaml").open(
+        encoding="utf-8"
+    ) as stream:
+        production_config = yaml.safe_load(stream)
+    with (config_dir / "invariant_affordance_half_speed.yaml").open(
+        encoding="utf-8"
+    ) as stream:
+        half_speed_config = yaml.safe_load(stream)
+
+    production_kwargs = production_config["tasks"][0]["kwargs"]
+    half_speed_kwargs = half_speed_config["tasks"][0]["kwargs"]
+    assert half_speed_kwargs["motion_velocity_scaling_factor"] == pytest.approx(
+        production_kwargs["motion_velocity_scaling_factor"] * 0.05
+    )
+    assert half_speed_kwargs[
+        "motion_acceleration_scaling_factor"
+    ] == pytest.approx(
+        production_kwargs["motion_acceleration_scaling_factor"] * 0.05
+    )
+
+    for key, value in production_kwargs.items():
+        if key not in {
+            "motion_velocity_scaling_factor",
+            "motion_acceleration_scaling_factor",
+        }:
+            assert half_speed_kwargs[key] == value
+
+    assert half_speed_config["manipulation_preflight"] == (
+        production_config["manipulation_preflight"]
+    )

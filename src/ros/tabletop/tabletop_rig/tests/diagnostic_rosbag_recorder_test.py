@@ -181,7 +181,7 @@ def test_recorder_keeps_late_configured_topics_discoverable(monkeypatch):
 
     diagnostic_rosbag_recorder._make_recorder(args)
 
-    assert captured["node_name"] == "rosbag2_recorder"
+    assert captured["node_name"] == "rosbag2_recorder_tmp"
     assert captured["record"].include_unpublished_topics is True
     assert captured["record"].is_discovery_disabled is False
     assert captured["record"].topics == []

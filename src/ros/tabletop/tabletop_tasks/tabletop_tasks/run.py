@@ -35,7 +35,9 @@ from pathlib import Path
 
 import yaml
 from tabletop_interfaces.msg import TaskEvent
+from tabletop_rig import task_events
 from tabletop_rig.nodes import Commander
+from tabletop_rig.utils.recording_gate import wait_for_recording_gate
 
 from tabletop_py.utils.common import yaml_dump_string
 from tabletop_tasks.tasks.base import BaseTask
@@ -52,57 +54,6 @@ def _current_session_id() -> str:
         except OSError:
             pass
     return time.strftime("task_%Y-%m-%d_%H-%M-%S")
-
-
-async def _wait_for_flir_preflight(commander: Commander) -> None:
-    """Wait until this launch session has passed camera recording checks."""
-    bag_root = os.environ.get("ROS_BAG_DIR")
-    if not bag_root:
-        raise RuntimeError(
-            "ROS_BAG_DIR is required when FLIR recording preflight is enabled"
-        )
-    report_path = Path(bag_root) / "latest" / "flir_preflight.yaml"
-    launch_epoch = float(os.environ.get("TABLETOP_TASK_LAUNCH_EPOCH", "0"))
-    timeout_sec = float(
-        os.environ.get("TABLETOP_FLIR_PREFLIGHT_TIMEOUT", "90")
-    )
-    deadline = time.monotonic() + timeout_sec
-
-    commander.log(f"Waiting for FLIR recording preflight: {report_path}")
-    while time.monotonic() < deadline:
-        try:
-            is_current = (
-                report_path.exists()
-                and report_path.stat().st_mtime >= launch_epoch
-            )
-            if is_current:
-                with report_path.open(encoding="utf-8") as file:
-                    report = yaml.safe_load(file)
-                if report.get("status") != "PASS":
-                    failures = "; ".join(report.get("failures", []))
-                    raise RuntimeError(f"FLIR preflight failed: {failures}")
-                if report.get("robot_recording_preflight", {}).get(
-                    "status"
-                ) != "PASS":
-                    # A camera-only/old report must not release the task.
-                    await asyncio.sleep(0.1)
-                    continue
-                rates = report.get("metadata_rates_hz", {})
-                commander.log(
-                    "FLIR recording preflight passed: "
-                    + ", ".join(
-                        f"{camera}={rate:.1f} Hz"
-                        for camera, rate in sorted(rates.items())
-                    )
-                )
-                return
-        except FileNotFoundError:
-            pass
-        await asyncio.sleep(0.1)
-
-    raise RuntimeError(
-        f"FLIR recording preflight did not pass within {timeout_sec:.1f}s"
-    )
 
 
 async def run_tasks(commander: Commander, config_file: str) -> None:
@@ -134,16 +85,25 @@ async def run_tasks(commander: Commander, config_file: str) -> None:
     # Only a standalone right-arm smooth-pursuit run can start across the
     # virtual wall. Other tasks still validate against the normal scene.
     tasks = config["tasks"]
-    if (
+    allow_pursuit_wall = (
         len(tasks) == 1
         and tasks[0]["class"] == "SmoothPursuitTask"
         and tasks[0].get("kwargs", {}).get("robot_name") == "right_manipulator"
-    ):
-        commander.validate_task_start_state(allow_right_presentation_wall=True)
-    else:
-        commander.validate_task_start_state()
+    )
+
+    def check_start_pose():
+        if allow_pursuit_wall:
+            commander.validate_task_start_state(
+                allow_right_presentation_wall=True
+            )
+        else:
+            commander.validate_task_start_state()
+
+    check_start_pose()
+    receipt = None
     if os.environ.get("TABLETOP_REQUIRE_FLIR_PREFLIGHT") == "true":
-        await _wait_for_flir_preflight(commander)
+        receipt = await wait_for_recording_gate(commander.log)
+    commander.raise_if_rig_safety_faulted()
     if os.environ.get("TABLETOP_REQUIRE_EYELINK_RECORDER") == "true":
         eyelink_timeout = float(
             os.environ.get("TABLETOP_EYELINK_RECORDER_TIMEOUT", "10")
@@ -191,24 +151,58 @@ async def run_tasks(commander: Commander, config_file: str) -> None:
                         )
 
     print(f"Tasks config: {yaml_dump_string(config, width=80)}")
+    task_module = importlib.import_module("tabletop_tasks.tasks")
 
     # Enable the reference TTL only for actual task execution. Firmware drives
     # the output LOW immediately when disabled; finally also covers Ctrl-C and
     # task failures.
+    if receipt is not None:
+        await asyncio.to_thread(receipt.require_unchanged)
+    commander.raise_if_rig_safety_faulted()
+    # The arms may have been repositioned during a slow recorder/cache check.
+    if receipt is not None or preflight_config is not None:
+        check_start_pose()
+    await commander.finish_task_preflight()
+    if receipt is not None:
+        await asyncio.to_thread(receipt.require_unchanged)
+    commander.raise_if_rig_safety_faulted()
     await commander.set_sync_pulses(enable=True)
     commander.publish_task_event(
         TaskEvent.TASK_STARTED,
         session_id=_current_session_id(),
     )
+    outcome = task_events.TASK_FAILED
     try:
         for task_config in config["tasks"]:
             task: BaseTask = getattr(
-                importlib.import_module("tabletop_tasks.tasks"),
+                task_module,
                 task_config["class"],
             )(commander=commander, **task_config["kwargs"])
 
             print(f"Running task: {task_config['class']}")
             await task.run()
+        if not commander.rig_safety_faulted:
+            outcome = task_events.TASK_COMPLETED
+    except asyncio.CancelledError:
+        if not commander.rig_safety_faulted:
+            outcome = task_events.TASK_CANCELLED
+        raise
     finally:
-        commander.publish_task_event(TaskEvent.TASK_ENDED)
-        await commander.set_sync_pulses(enable=False)
+        try:
+            await commander.set_sync_pulses(enable=False)
+        except asyncio.CancelledError:
+            if outcome == task_events.TASK_COMPLETED:
+                outcome = task_events.TASK_CANCELLED
+            raise
+        except BaseException:
+            outcome = task_events.TASK_FAILED
+            raise
+        finally:
+            if commander.rig_safety_faulted:
+                outcome = task_events.TASK_FAILED
+            commander.publish_task_event(outcome)
+            commander.publish_task_event(TaskEvent.TASK_ENDED)
+
+
+# The generic Commander runner otherwise keeps its normal strict startup.
+run_tasks.inhibited_preflight = True

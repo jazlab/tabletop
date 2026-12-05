@@ -112,6 +112,7 @@ struct UnbagOptions
   /// before writing. If false (the default), unbagging resumes where a prior
   /// interrupted run left off.
   bool overwrite = false;
+  bool check_schemas_only = false;
 
   /// Number of worker threads in the shared pool that decodes images (and any
   /// other per-message-parallel handler). 0 means "auto" (hardware

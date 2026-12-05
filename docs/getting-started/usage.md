@@ -272,9 +272,6 @@ selection, `--jobs`, `--csv-batch-size`, `--image-encoding`, resume/overwrite
 semantics) is documented in `src/ros/tabletop/tabletop_unbag/README.md`.
 
 !!! note "Legacy Python converter"
-    `tabletop_unbag` was ported from a Python converter
-    (`tabletop_rig.utils.rosbag`, `rosbag_to_csv`). That converter's `tt-launch`
-    target has been removed and it is slated for retirement — prefer `unbag`. It
-    currently survives only as the `ros2 run tabletop_rig rosbag_to_csv` entry
-    point and the import used by the gaze-calibration scripts (which will move to
-    `tabletop_unbag`; see `docs/fix-plan.md`).
+    The Python `rosbag_to_csv` CLI is retired. Use
+    [`tt-export`](../guide/offline-export.md) for session exports; pass existing
+    exported CSVs to calibration. The guarded launcher always uses fresh outputs.

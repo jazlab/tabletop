@@ -80,9 +80,18 @@ def test_nas_requires_explicit_expected_share(nas):
         storage.validate_nas_storage(str(directory), str(mount), "")
 
 
-def test_reader_profile_is_bounded_best_effort_and_does_not_mutate_input():
+@pytest.mark.parametrize(
+    "image_topic",
+    [
+        "/cam_sync/camera/image_raw/compressed",
+        "/cam_sync/camera/archive_frame",
+    ],
+)
+def test_reader_profile_is_bounded_best_effort_and_does_not_mutate_input(
+    image_topic,
+):
     original = {
-        "/cam_sync/camera/image_raw/compressed": {
+        image_topic: {
             "depth": 32,
             "reliability": "best_effort",
         },
@@ -91,7 +100,7 @@ def test_reader_profile_is_bounded_best_effort_and_does_not_mutate_input():
     expected = deepcopy(original)
     result = storage.recorder_qos_profiles(original, nas=True)
     assert original == expected
-    assert result["/cam_sync/camera/image_raw/compressed"] == {
+    assert result[image_topic] == {
         "history": "keep_last",
         "depth": 512,
         "reliability": "best_effort",

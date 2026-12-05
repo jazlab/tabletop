@@ -52,24 +52,61 @@ physical frames can receive the same estimated header timestamp and a later
 frame can compensate with a larger timestamp interval, even while `camera_time`
 and FrameID remain continuous. For offline analysis:
 
-- use each camera's `meta` stream (`camera_frame_id`, `camera_time`, and
-  synchronization-validity fields) to detect skips and validate the per-camera
-  frame relationship;
-- join repeated header timestamps by occurrence order, never by timestamp alone;
-- retain the exact video timestamp sidecar (`header_stamp_ns`, `bag_time_ns`, and
+- New recordings: use `/cam_sync/<camera>/archive_frame`
+  (`flir_camera_msgs/msg/ArchiveFrame`). Its color JPEG, native frame ID,
+  camera time (ns), host callback time (ns), exposure-end line status, and
+  independent validity flags all come from **one SDK exposure**. Frame ID zero
+  and TTL low can both be valid. The SDK buffer is copied before the callback
+  returns. Matched and unmatched live timestamps use the same encoder; the
+  latter retain their host arrival header and are not evidence of simultaneity.
+- Use multiple shared jittered TTL edges (Line3, bit 3 of `line_status`) to
+  establish alignment; equal per-camera IDs, ROS headers, or a single edge
+  are not sufficient. All participating cameras must actually receive the TTL.
+  Leave ambiguous frames unmatched. Preserve raw records regardless.
+- In legacy bags with separate pixel and metadata topics, timestamp joins
+  with duplicate stamps or missing records are ambiguous. Do not present an
+  occurrence-order guess as verified exposure identity.
+- Retain the exact video timestamp sidecar (`header_stamp_ns`, `bag_time_ns`, and
   `pts_adjusted`) and the original MCAP data; video PTS may be adjusted to remain
-  strictly increasing when source header stamps repeat; and
-- validate camera alignment against the timing tolerance required by the
-  experiment. Treat frames marked synchronization-invalid as unmatched archival
-  data rather than synchronized observations.
+  strictly increasing when source header stamps repeat.
+- Validate camera alignment against the timing tolerance required by the
+  experiment. A live fallback frame can still be aligned if independent
+  native-clock and TTL evidence supports it; its ROS stamp does not prove it.
 
 ### Localizing FLIR losses
 
 The synchronized driver emits one structured `[FLIR_PIPELINE]` line per camera
 every five seconds using its existing status timer. Normal sessions retain it
-in the driver log and recorded `/rosout`; it adds no per-frame log messages or
-new ROS topics. Camera input queues, DDS reliability, image quality, trigger
-rate and planning parameters are not changed by these diagnostics.
+in the driver log and recorded `/rosout`. For new recordings,
+`/cam_sync/<camera>/archive_drop` additionally records the native ID (if
+known) and reason for an incomplete SDK callback, invalid pixel extent, full
+publisher queue, or encoder/publisher failure. These records describe driver losses:
+they do not substitute for checking the frames actually received in the bag.
+The live `meta`, `meta_unmatched`, raw, and compressed topics remain available;
+the recorder selects only the bundled frame and exception stream for each
+camera. The standard grid consumes `archive_preview`: at most 10 times per
+second per subscribed camera the publisher reuses that frame's compressed
+bytes. This avoids sending six full-rate JPEG streams to Python just to discard
+most frames. A full-rate compatibility JPEG is sent only to explicit legacy
+subscribers. The 1 Hz `archive_sample` is the byte length of an actual emitted
+JPEG, not acknowledgement from the recorder.
+
+Before relying on this format for new sessions, rebuild the camera messages,
+both driver components and recorder/analysis consumers together, then verify
+six-camera throughput, JPEG color, recorded ID continuity, and multiple
+observable TTL edges per camera on a controlled test recording. A preflight
+sample checks a decodable color JPEG with valid native fields, not the timing
+offset, physical wiring, every subsequent frame, or intrinsic calibration.
+
+For an offline CPU comparison, build `spinnaker_camera_driver` with
+`-DBUILD_ARCHIVE_BENCHMARK=ON` and run its build-directory
+`benchmark_archive` with six 1920×1200 BayerRGGB8 PGM files (one per camera).
+It times the owned row copy, demosaicing, and quality-80 JPEG encoding on six
+parallel camera workers, with no SDK acquisition, ROS serialization, or disk
+writes. With six archived August 26 images and six i9-14900K performance cores,
+two short runs processed 799 and 820 frames/s aggregate; individual cameras
+exceeded 133 frames/s. Repeating a fixed scene is not evidence that a full rig
+and recorder can sustain 720 frames/s under experiment load.
 
 | Fields | Meaning |
 | --- | --- |
@@ -82,9 +119,10 @@ rate and planning parameters are not changed by these diagnostics.
 
 Lifetime counters reset when the camera object is recreated. Recent interval
 peaks reset when logged. SDK and driver snapshots are collected sequentially,
-so counts can differ transiently by in-flight frames. No SDK feature queries,
-payload copies or logging are added to the acquisition callback; bookkeeping
-uses its existing queue mutex. Publishing timing adds two thread CPU-clock
+so counts can differ transiently by in-flight frames. The counters themselves
+use the existing queue mutex. The acquisition callback owns the pixel copy;
+color conversion and JPEG compression run on the per-camera publisher thread.
+Publishing timing adds two thread CPU-clock
 reads and a short counter update per frame. Unit tests cover independent loss
 counters, unmatched archival outcomes and interval-versus-lifetime peaks.
 

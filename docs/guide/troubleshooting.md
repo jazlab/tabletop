@@ -260,19 +260,18 @@ container has been **removed** (its definition is preserved in
 
 ## Gaze estimation
 
-Run the pipeline steps individually for debugging:
+For current recordings, use the [pupil-corrected workflow](pupil-corrected-gaze.md):
 
 ```bash
-tt-gaze-preprocess -d /path/to/export
-tt-gaze-train -d /path/to/session
-tt-gaze-visualize -d /path/to/session
+tt-gaze-align-pursuit /path/to/export aligned.npz
+tt-gaze-fit-pupil aligned.npz weights.npz
 ```
 
-For right-arm smooth pursuit, calibration now selects the OptiTrack point
+In the deprecated legacy calibration workflow, automatic selection finds the OptiTrack point
 that stays fixed relative to the tool during motion, regardless of its array
 slot. Pass a directory containing the EyeLink and marker CSVs plus
 `right_tcp_pose_broadcaster_pose.csv` (from `/right_tcp_pose_broadcaster/pose`).
-`tt-gaze-calibrate` requests that topic when converting a bag. Selection uses
+Export that topic along with the EyeLink and marker data before running calibration. Selection uses
 the rig's standard `right_base` and `optitrack` transforms. It excludes
 missing or ambiguous frames and does not interpolate across them. If two
 points move with the tool, or the TCP stream is unavailable, use

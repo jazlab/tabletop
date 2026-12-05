@@ -3,6 +3,8 @@
 import argparse
 import json
 import os
+import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,7 +29,11 @@ REQUIRED_ROBOT_TOPICS = (
     "/left_force_torque_sensor_broadcaster/wrench",
     "/right_force_torque_sensor_broadcaster/wrench",
 )
-REQUIRED_OPTITRACK_TOPICS = ("/markers", "/rigid_bodies")
+REQUIRED_OPTITRACK_TOPICS = (
+    "/markers",
+    "/rigid_bodies",
+    "/optitrack/frame_identity",
+)
 REQUIRED_TASK_TOPICS = ("/tabletop/task_event",)
 EYELINK_REPORT_WAIT_SEC = 30.0
 
@@ -68,8 +74,10 @@ def _wait_for_eyelink_report(
 
 def build_session_report(
     session_dir: str | os.PathLike[str],
+    *,
+    full_archive: bool = False,
 ) -> dict[str, Any]:
-    """Build a quick count-based integrity report without scanning MCAP data."""
+    """Summarize bag evidence, distinguishing sampled from exhaustive checks."""
     session_path = Path(session_dir).resolve()
     counts = _topic_counts(session_path)
     checks: list[dict[str, Any]] = []
@@ -81,9 +89,72 @@ def build_session_report(
         flir_preflight = {}
     calibration = flir_preflight.get("camera_info", {})
     preflight_ok = flir_preflight.get("status") == "PASS"
+    archive = {}
+    scan_error = None
+    if any(n.endswith("/archive_frame") for n in counts):
+        try:
+            cmd = [
+                sys.executable,
+                "-m",
+                "tabletop_rig.utils.archive_integrity",
+                str(session_path),
+            ]
+            if full_archive:
+                cmd.append("--full")
+            # No long read on the recorder's shutdown path. Full offline scans
+            # are requested explicitly and need not finish inside a launch grace period.
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=None if full_archive else 10,
+            )
+            archive = json.loads(result.stdout.strip().splitlines()[-1])
+        except (
+            ValueError,
+            IndexError,
+            OSError,
+            subprocess.SubprocessError,
+        ) as exc:
+            scan_error = str(exc)
+            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                scan_error = exc.stderr.strip().splitlines()[-1][:500]
 
     for camera in CAMERAS:
         prefix = f"/cam_sync/{camera}"
+        if f"{prefix}/archive_frame" in counts:
+            data = archive.get(camera)
+            if not data or not data["rows_checked"]:
+                _add_check(
+                    checks,
+                    "WARN"
+                    if not full_archive and counts[f"{prefix}/archive_frame"]
+                    else "ERROR",
+                    camera,
+                    f"archive unverified: {scan_error or 'no frames inspected'}",
+                )
+            else:
+                bad = (
+                    (full_archive and not data["complete_scan"])
+                    or data["invalid_jpeg"]
+                    or data["invalid_metadata"]
+                    or data["duplicate_or_reused_ids"]
+                    or data["observed_span_excess_over_bag_count"]
+                    or data["missing_inside_native_id_span"]
+                    or data["source_reported_drops"]
+                )
+                level = (
+                    "ERROR"
+                    if bad
+                    else "PASS"
+                    if data["complete_scan"] and preflight_ok
+                    else "WARN"
+                )
+                _add_check(
+                    checks, level, camera, json.dumps(data, sort_keys=True)
+                )
+            continue
         image_count = counts.get(f"{prefix}/image_raw/compressed", 0)
         if image_count == 0:
             image_count = counts.get(f"{prefix}/image_raw", 0)
@@ -102,15 +173,7 @@ def build_session_report(
         meta_delta = image_count - meta_count
         unmatched_meta_delta = unmatched_image_count - unmatched_meta_count
         calibration_saved = camera in calibration
-        level = (
-            "PASS"
-            if meta_delta == 0
-            and unmatched_meta_delta == 0
-            and unmatched_image_count == 0
-            and calibration_saved
-            and preflight_ok
-            else "WARN"
-        )
+        level = "WARN"  # Legacy separate image/meta counts cannot prove frame identity.
         _add_check(
             checks,
             level,
@@ -121,7 +184,8 @@ def build_session_report(
             f"archived_unmatched_meta={unmatched_meta_count} "
             f"(image-meta={unmatched_meta_delta}), "
             f"camera_info_snapshot={calibration_saved}, "
-            f"preflight={flir_preflight.get('status', 'absent')}",
+            f"preflight={flir_preflight.get('status', 'absent')}; "
+            "legacy count check only; payloads and native ID gaps not verified",
         )
 
     eyelink_path = session_path / "eyelink_integrity.json"
@@ -156,6 +220,24 @@ def build_session_report(
             f"source_samples={source_samples}, "
             f"unpublished_samples={unpublished_samples}, "
             f"edf_saved={edf_saved}",
+        )
+        conversion = session_path / "eyelink_conversion.json"
+        decoded = (
+            json.loads(conversion.read_text()) if conversion.is_file() else {}
+        )
+        coverage = decoded.get("coverage") or {}
+        _add_check(
+            checks,
+            "PASS"
+            if decoded.get("status") == "complete"
+            and coverage.get("status") == "pass"
+            else "ERROR"
+            if decoded.get("status") == "error"
+            else "WARN",
+            "eyelink_edf_coverage",
+            f"decode={decoded.get('status', 'pending/unverified')}, "
+            f"sample_coverage={coverage.get('status', 'not verified')}; "
+            "see eyelink_conversion.json for the post-close result",
         )
     else:
         _add_check(
@@ -207,13 +289,18 @@ def generate_session_report(
     session_dir: str | os.PathLike[str],
     *,
     eyelink_report_timeout_sec: float = EYELINK_REPORT_WAIT_SEC,
+    full_archive: bool = False,
 ) -> dict[str, Any]:
     """Build, atomically save, and print a concise integrity report."""
     _wait_for_eyelink_report(
         Path(session_dir).resolve(), eyelink_report_timeout_sec
     )
-    report = build_session_report(session_dir)
-    report_path = Path(session_dir).resolve() / "session_integrity.json"
+    report = build_session_report(session_dir, full_archive=full_archive)
+    report_path = Path(session_dir).resolve() / (
+        "session_integrity_full.json"
+        if full_archive
+        else "session_integrity.json"
+    )
     temporary_path = report_path.with_suffix(".json.tmp")
     with temporary_path.open("w", encoding="utf-8") as file:
         json.dump(report, file, indent=2, sort_keys=True)
@@ -234,12 +321,19 @@ def generate_session_report(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--full-archive",
+        action="store_true",
+        help="Offline: read and decode every bundled FLIR frame",
+    )
+    parser.add_argument(
         "session_dir",
         nargs="?",
         default=os.path.join(os.environ.get("ROS_BAG_DIR", "/bags"), "latest"),
     )
     args = parser.parse_args()
-    report = generate_session_report(args.session_dir)
+    report = generate_session_report(
+        args.session_dir, full_archive=args.full_archive
+    )
     return 0 if report["overall"] != "ERROR" else 1
 
 

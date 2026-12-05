@@ -28,11 +28,14 @@ def test_success_only_publishes_complete_csv_and_keeps_capture_report(
     def converter(path, *, output_path):
         assert Path(path) == edf
         assert edf.with_suffix(".csv").read_text() == "old CSV"
-        Path(output_path).write_text("time,input\n0,127\n")
+        Path(output_path).write_text("time,input,tracker_time_ms\n0,127,42\n")
 
     assert eyelink_csv.convert(edf, converter) == edf.with_suffix(".csv")
     assert edf.read_bytes() == b"source EDF"
-    assert edf.with_suffix(".csv").read_text() == "time,input\n0,127\n"
+    assert (
+        edf.with_suffix(".csv").read_text()
+        == "time,input,tracker_time_ms\n0,127,42\n"
+    )
     assert (
         json.loads(
             (edf.parent.parent / "eyelink_conversion.json").read_text()
@@ -91,6 +94,24 @@ def wait_until(predicate):
             "worker did not reach expected state"
         )
         time.sleep(0.01)
+
+
+def test_real_sample_bounds_required_no_subject_not_an_error(tmp_path):
+    path = tmp_path / "decoded.csv"
+    path.write_text("tracker_time_ms,left_x\n100,\n101,\n102,\n")
+    src = dict(
+        expected_period_ms=1,
+        first_tracker_time_ms=100,
+        last_tracker_time_ms=102,
+        samples=3,
+    )
+    assert eyelink_csv.edf_coverage(path, src)["status"] == "pass"
+    for times in ("100\n101\n", "100\n100\n102\n", "200\n201\n202\n"):
+        path.write_text("tracker_time_ms\n" + times)
+        assert eyelink_csv.edf_coverage(path, src)["status"] == "warning"
+    path.write_text("tracker_time_ms\n")
+    with pytest.raises(ValueError, match="no samples"):
+        eyelink_csv.edf_coverage(path, src)
 
 
 def test_worker_waits_for_bag_close_serializes_jobs_and_pins_session(
