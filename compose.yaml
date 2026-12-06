@@ -80,7 +80,7 @@ services:
 
   # General-purpose build container used by the host tt-build wrapper. Privileged
   # with /dev mounted and the platformio-core cache so the same service can build
-  # the colcon workspace, package the Foxglove plugin, AND build/flash the
+  # the colcon workspace and build/flash the
   # Teensy/Flic firmware.
   builder:
     extends: ros-base
@@ -90,14 +90,6 @@ services:
       - /dev:/dev
       - platformio-core:/platformio
     privileged: true
-
-  # Foxglove bridge: exposes a WebSocket (ws://localhost:8765) for the Foxglove app.
-  foxglove:
-    extends: ros-base
-    container_name: tabletop-foxglove
-    profiles: !override [ real, sim ]
-    restart: unless-stopped
-    command: tt-launch foxglove
 
   # Optional main rig view. Off by default to avoid redundant rendering;
   # workspace 2 retains the standard full-rig view.

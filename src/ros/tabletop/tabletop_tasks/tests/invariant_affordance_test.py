@@ -509,9 +509,10 @@ def test_reduced_speed_config_only_uses_five_percent_motion_limits() -> None:
         encoding="utf-8"
     ) as stream:
         production_config = yaml.safe_load(stream)
-    with (config_dir / "invariant_affordance_half_speed.yaml").open(
-        encoding="utf-8"
-    ) as stream:
+    local_config = config_dir / "invariant_affordance_half_speed.yaml"
+    if not local_config.exists():
+        pytest.skip("Optional site-local reduced-speed task is not installed")
+    with local_config.open(encoding="utf-8") as stream:
         half_speed_config = yaml.safe_load(stream)
 
     production_kwargs = production_config["tasks"][0]["kwargs"]

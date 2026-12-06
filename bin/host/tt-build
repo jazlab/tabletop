@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Build TableTop components from the host
-# Usage: tt-build <colcon|microros|foxglove> [options...]  — thin host wrapper; see bin/container/tt-build for the full option list
+# Usage: tt-build <colcon|microros> [options...]  — thin host wrapper; see bin/container/tt-build for the full option list
 # Wraps: docker compose run --rm builder tt-build
 # Runs on: host
 # Environment: TABLETOP_DIR
 # Notes: Uses the privileged `builder` service (/dev + platformio-core mounts) so
-#        the same wrapper can build the colcon workspace, the Foxglove plugin,
+#        the same wrapper can build the colcon workspace
 #        and the Teensy firmware.
 
 set -eo pipefail
@@ -23,7 +23,6 @@ All arguments are forwarded verbatim to the container's tt-build.
 Components:
   colcon     Build the ROS 2 workspace with colcon
   microros   Build/upload the Teensy micro-controller firmware (PlatformIO)
-  foxglove   Package the Foxglove MoveIt message converter plugin (.foxe)
 
 Run '$0 <component> --help' for component-specific options.
 

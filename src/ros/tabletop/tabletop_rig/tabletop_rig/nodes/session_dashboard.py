@@ -39,7 +39,11 @@ from tabletop_rig.nodes.ttl_dashboard import (
     FLIR_LINE,
     OptitrackTTLDetector,
 )
-from tabletop_rig.source_loss import SourceLossTally, parse_source_loss
+from tabletop_rig.source_loss import (
+    SourceLossTally,
+    TransportLossTally,
+    parse_source_loss,
+)
 from tabletop_rig.task_events import (
     TASK_CANCELLED,
     TASK_COMPLETED,
@@ -289,10 +293,7 @@ class SessionHealthState:
         self.ttl_last_state: dict[str, bool | None] = {
             row: None for row in ROWS
         }
-        self.transport_totals: dict[tuple[str, str], int] = {}
-        self._startup_loss: dict[tuple[str, str], int] = {}
-        self._poststart_keys: set[tuple[str, str]] = set()
-        self.transport_session_lost: dict[str, int] = {}
+        self.transport_loss = TransportLossTally()
         self.source_loss = {
             row: SourceLossTally(12.0 if row in CAMERAS else 3.0)
             for row in SOURCE_LOSS_ROWS
@@ -322,9 +323,7 @@ class SessionHealthState:
         for edges in self.observed_rises.values():
             edges.clear()
         self.ttl_last_state = {row: None for row in ROWS}
-        self.transport_session_lost = {}
-        self._startup_loss = self.transport_totals.copy()
-        self._poststart_keys.clear()
+        self.transport_loss.begin()
         for tally in self.source_loss.values():
             tally.begin(stamp)
         self._completed = None
@@ -394,7 +393,7 @@ class SessionHealthState:
                 completed = self._make_snapshot(
                     now, status=self.terminal_status, now_epoch=stamp
                 )
-                self.transport_totals.clear()
+                self.transport_loss.end()
                 for tally in self.source_loss.values():
                     tally.end()
                 self._completed = completed
@@ -463,38 +462,12 @@ class SessionHealthState:
                 and stamp <= self.ended_epoch
             ):
                 return
-            key = (publisher, topic)
-            previous = self.transport_totals.get(key)
-            if (
-                self.running
-                and stamp is not None
-                and stamp < self.started_epoch
-            ):
-                # /rosout and task events use different subscriptions. A startup
-                # total arriving late still belongs to startup, even if we've
-                # already displayed part of it as post-start loss.
-                old = self._startup_loss.get(key, 0)
-                if current > old:
-                    self._startup_loss[key] = current
-                    if key in self._poststart_keys:
-                        self.transport_session_lost[topic] = max(
-                            0,
-                            self.transport_session_lost.get(topic, 0)
-                            - (current - old),
-                        )
-                    else:
-                        self.transport_totals[key] = current
-                return
-            self.transport_totals[key] = current
-            if not self.running:
-                return
-            self._poststart_keys.add(key)
-            if previous is None or current < previous:
-                increment = current
-            else:
-                increment = current - previous
-            self.transport_session_lost[topic] = (
-                self.transport_session_lost.get(topic, 0) + increment
+            self.transport_loss.record(
+                publisher,
+                topic,
+                current,
+                running=self.running,
+                before_start=(self.running and stamp is not None and stamp < self.started_epoch),
             )
 
     def update_disk(self, path: Path = BAG_ROOT) -> None:
@@ -513,7 +486,7 @@ class SessionHealthState:
 
     def _transport_lost_for_row(self, row: str) -> int:
         total = 0
-        for topic, lost in self.transport_session_lost.items():
+        for topic, lost in self.transport_loss.by_topic.items():
             if row in _row_for_topic(topic):
                 total += lost
         return total

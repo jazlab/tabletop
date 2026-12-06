@@ -383,3 +383,51 @@ def test_schema_only_worker_has_no_writable_bind_mounts_or_gpu(plan):
     assert all(
         s.endswith(",readonly") for s in cmd if s.startswith("type=bind")
     )
+
+
+@pytest.mark.parametrize("failed_stage", ["groups", "audit"])
+def test_failed_postprocessing_never_marks_export_complete(
+    plan, monkeypatch, failed_stage
+):
+    calls = []
+
+    class Process:
+        def wait(self, **kwargs):
+            (plan.output / "export_manifest.json").write_text(
+                json.dumps(manifest(plan.selected))
+            )
+            return 0
+
+        def poll(self):
+            return 0
+
+    def stage(name, result):
+        def run(*args):
+            calls.append(name)
+            if name == failed_stage:
+                raise RuntimeError(name)
+            return result
+
+        return run
+
+    monkeypatch.setattr(
+        export.subprocess, "Popen", lambda *args, **kwargs: Process()
+    )
+    monkeypatch.setattr(
+        export.subprocess, "run", lambda cmd, **kw: calls.append(cmd[1])
+    )
+    monkeypatch.setattr(
+        export,
+        "export_groups",
+        stage("groups", {"status": "supported_groups"}),
+    )
+    monkeypatch.setattr(export, "audit_export_streams", stage("audit", {}))
+    with pytest.raises(RuntimeError, match=failed_stage):
+        export.run_export(plan)
+    assert calls == (
+        ["stop", "groups", "start"]
+        if failed_stage == "groups"
+        else ["stop", "groups", "audit", "start"]
+    )
+    assert (plan.output / "EXPORT_INCOMPLETE").is_file()
+    assert not (plan.output / "export_complete.json").exists()

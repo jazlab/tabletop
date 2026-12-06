@@ -86,8 +86,8 @@ uv sync            # or: uv sync --extra cu130
 # 4. Generate the .env file (detects FLIR cameras / PulseAudio)
 tt-env-gen
 
-# 5. Edit .env to fill in your personal preferences (e.g. noVNC / Foxglove
-#    ports) and your hardware: TEENSY_DEV, and COMMANDER_RUNTIME=nvidia if you
+# 5. Edit .env to fill in your personal preferences (e.g. noVNC
+#    port) and your hardware: TEENSY_DEV, and COMMANDER_RUNTIME=nvidia if you
 #    want the containers to have GPU access (see "GPU" below — it defaults to
 #    runc and is NOT auto-detected).
 nano .env          # or whatever editor you prefer
@@ -104,8 +104,8 @@ tt-compose --profile='*' pull
 # 7. Build the ROS 2 workspace inside the builder container. Use `--all` the
 #    first time so the external modules (moveit2, etc.) are built too; after
 #    that, `tt-build colcon` (without `--all`) rebuilds just the tabletop
-#    packages. Build the Foxglove plugin and firmware separately when you need
-#    them (see Usage).
+#    packages. Build the Teensy firmware separately when you need
+#    it (see Usage).
 tt-build colcon --all
 ```
 

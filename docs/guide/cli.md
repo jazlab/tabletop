@@ -11,7 +11,8 @@ depending on context. Under the hood, the host wrappers mostly shell out to
 | Command | Description |
 | --- | --- |
 | `tt-compose` | Wrapper for `docker compose` with TableTop defaults (generates `.env` if missing) |
-| `tt-build` | Build a component (`colcon`/`microros`/`foxglove`) via the privileged `builder` container |
+| `tt-test-offline` | Run project Python and synthetic ROS integration tests in a hardware-isolated container |
+| `tt-build` | Build a component (`colcon`/`microros`) via the privileged `builder` container |
 | `tt-env-gen` | Generate `.env` from `.env.example` with hardware detection |
 | `tt-attach` | Open a shell in a compose service (a fresh container by default; `-e` to reuse a running one) |
 | `tt-flir-reset` | Reset FLIR cameras (reload udev, factory reset, regenerate env) |
@@ -30,7 +31,7 @@ depending on context. Under the hood, the host wrappers mostly shell out to
 
 | Command | Description |
 | --- | --- |
-| `tt-build` | Build a component: `colcon` (workspace), `microros` (firmware), or `foxglove` (plugin) |
+| `tt-build` | Build a component: `colcon` (workspace) or `microros` (firmware) |
 | `tt-launch` | Launch ROS 2 nodes (commander, tasks, dual_ur, …) |
 | `tt-kill-ros` | Kill all running ROS 2 processes |
 
@@ -40,6 +41,22 @@ depending on context. Under the hood, the host wrappers mostly shell out to
 | --- | --- |
 | `tt-clean` | Clean build artifacts, logs, caches, etc. (by flag) |
 
+## Running regression tests without the rig
+
+From an already built checkout, run `./bin/host/tt-test-offline`. It uses the
+installed Jazzy overlay and local container image. For an isolated review
+checkout with **matching dependencies**, run:
+
+```bash
+TABLETOP_TEST_DEPS=/path/to/built/checkout ./bin/host/tt-test-offline
+```
+
+To select a suite, append its pytest path (e.g. `tests/session_export_test.py`).
+The test container has one CPU, a private network namespace with no external
+network, a temporary writable directory and read-only source/dependency mounts.
+It does not mount the Docker socket, GPU, recording storage or rig devices.
+It tests software behavior; it does not certify hardware or calibration.
+
 ## `tt-build` components
 
 `tt-build <component> [options…]`, where `<component>` is one of:
@@ -48,13 +65,11 @@ depending on context. Under the hood, the host wrappers mostly shell out to
 | --- | --- |
 | `colcon` | the ROS 2 workspace (colcon) |
 | `microros` | the Teensy micro-controller firmware (PlatformIO) |
-| `foxglove` | the Foxglove MoveIt converter plugin (`.foxe` written to `$TABLETOP_DIR`) |
 
 !!! note "First build"
     Run `tt-build colcon --all` once to build the external modules (moveit2,
     etc.) as well; afterwards `tt-build colcon` rebuilds just the tabletop
-    packages. There is no `all` component — build `microros` and `foxglove`
-    separately when you need them.
+    packages. There is no `all` component — build `microros` separately when you need it.
 
 ### `colcon` options
 
@@ -80,14 +95,6 @@ depending on context. Under the hood, the host wrappers mostly shell out to
 --compiledb            Generate compile_commands.json for IDE integration
 ```
 
-### `foxglove` options
-
-```text
--o, --output <path>    Where to write the packaged .foxe (default: $TABLETOP_DIR).
-                       A directory keeps the packaged name; a path ending in
-                       .foxe renames the plugin to it.
-```
-
 ## `tt-launch` targets
 
 `tt-launch` runs inside a container — open one with `tt-attach <service>` (or use
@@ -96,7 +103,7 @@ the Dev Container), or run it as a one-shot from the host by prefixing it with
 Each target maps to a single launch file — `tt-launch` is a thin `ros2 launch`
 wrapper. Targets: `commander`, `tasks`,
 `dual_ur`, `teensy`, `flic`, `eyelink`, `flir_no_sync`, `flir_synchronized`,
-`flir_calibrate`, `optitrack`, `rosbag`, `rviz`, `foxglove`, `moveit`.
+`flir_calibrate`, `optitrack`, `rosbag`, `rviz`, `moveit`.
 
 ```bash
 tt-launch tasks task:=foraging_ordered robot_mode:=mock

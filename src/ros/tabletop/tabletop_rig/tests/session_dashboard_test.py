@@ -321,3 +321,12 @@ def test_stop_control_render_states(tmp_path):
     assert ready.shape == (HEIGHT, WIDTH, 3)
     assert pending.shape == (HEIGHT, WIDTH, 3)
     assert not np.array_equal(ready, pending)
+
+
+def test_recorder_repeats_and_reset_do_not_double_count_losses(tmp_path):
+    state = SessionHealthState(tmp_path / "health.json")
+    state.record_event(_event(TaskEvent.TASK_STARTED, 100))
+    prefix = "Messages lost on transport layer for topic '/markers'. Total lost: "
+    for stamp, total in [(102, 10), (103, 10), (104, 2), (105, 4)]:
+        state.record_transport_log(prefix + str(total), stamp, "rosbag2_recorder_session_1")
+    assert state.snapshot(now_epoch=106).rows["optitrack"].transport_lost == 14

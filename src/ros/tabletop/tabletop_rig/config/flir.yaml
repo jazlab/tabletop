@@ -2,16 +2,9 @@ common:
   camera_type: blackfly_s
   image_transport_plugins:
     enable_pub_plugins:
-      # - image_transport/foxglove
       # - image_transport/ffmpeg
       - image_transport/compressed
       # - image_transport/raw
-    foxglove:
-      encoder: h264_nvenc
-      encoder_av_options: "preset:p4,tune:ull"
-      # bit_rate: 16485760
-      # qmax: 3
-      gop_size: 1
     ffmpeg:
       encoder: h264_nvenc
       encoder_av_options: "preset:p4,tune:ull"

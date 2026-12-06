@@ -19,7 +19,7 @@ opened with `tt-attach`) or as a one-shot from the host via
 
 ### Building
 
-`tt-build` takes a required component (`colcon`, `microros`, or `foxglove`):
+`tt-build` takes a required component (`colcon` or `microros`):
 
 ```bash
 # Build the full workspace incl. external modules (moveit2) — run this first
@@ -43,9 +43,6 @@ tt-build colcon -m     # --only-modules
 # Build/upload the Teensy firmware (PlatformIO)
 tt-build microros
 
-# Package the Foxglove MoveIt plugin (.foxe written to $TABLETOP_DIR by
-# default, or to the -o/--output path)
-tt-build foxglove
 ```
 
 Other useful colcon flags: `-w/--workers N` (low-memory systems),
@@ -62,7 +59,7 @@ no longer an aggregate `rig` target (the old `rig.launch.py` was retired to
 below). Targets:
 `commander`, `tasks`, `dual_ur`, `teensy`, `flic`, `eyelink`,
 `flir_no_sync`, `flir_synchronized`, `flir_calibrate`, `optitrack`, `rosbag`,
-`rviz`, `foxglove`, `moveit`.
+`rviz`, `moveit`.
 
 ```bash
 # Launch the main commander node
@@ -162,8 +159,6 @@ src/
 ├── microros/                 # Teensy firmware (COLCON_IGNOREd; built with
 │   └── tabletop_teensy/      #   PlatformIO via tt-build microros, NOT colcon —
 │                             #   implements tabletop_interfaces in C)
-├── foxglove_moveit_msg_converter/   # Foxglove MoveIt plugin source (git submodule,
-│                             #   COLCON_IGNOREd; packaged via tt-build foxglove)
 └── ros/
     ├── tabletop/             # Main ROS 2 packages
     │   ├── tabletop_rig/         # Core rig control (nodes, interfaces)
@@ -182,12 +177,11 @@ src/
         └── ...               # image_transport, …
 ```
 
-`tabletop_py`, `src/microros`, and `src/foxglove_moveit_msg_converter` all carry a
+`tabletop_py` and `src/microros` each carry a
 `COLCON_IGNORE` marker, so `colcon`/`tt-build` skip them: `tabletop_py` is
 installed by `uv` and imported directly, `src/microros/tabletop_teensy` is
-firmware flashed by PlatformIO (`tt-build microros`), and
-`src/foxglove_moveit_msg_converter` is the Foxglove plugin source packaged by
-`tt-build foxglove`. The firmware and `tabletop_py` still matter to the ROS
+firmware flashed by PlatformIO (`tt-build microros`).
+The firmware and `tabletop_py` still matter to the ROS
 side — `tabletop_rig` wraps `tabletop_py`, and the firmware implements
 `tabletop_interfaces` services (`SetArmLock`, `SetReward`, `SetSolenoid`,
 `SetSmartglass`, `Ping`) in C.

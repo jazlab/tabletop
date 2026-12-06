@@ -1,4 +1,4 @@
-"""Low-rate, cumulative source diagnostics for the session dashboard."""
+"""Accumulate low-rate device and recorder loss reports for the session dashboard."""
 
 import math
 import re
@@ -120,3 +120,60 @@ class SourceLossTally:
             or now_epoch - self.last.stamp > self.freshness_seconds
         )
         return self.losses, incomplete
+
+
+class TransportLossTally:
+    """Convert cumulative recorder reports into per-topic post-start deltas.
+
+    The caller serializes updates and filters reports by session and publisher.
+    """
+
+    def __init__(self):
+        self._totals: dict[tuple[str, str], int] = {}
+        self._startup_loss: dict[tuple[str, str], int] = {}
+        self._poststart_keys: set[tuple[str, str]] = set()
+        self.by_topic: dict[str, int] = {}
+
+    def begin(self):
+        self.by_topic = {}
+        self._startup_loss = self._totals.copy()
+        self._poststart_keys.clear()
+
+    def end(self):
+        self._totals.clear()
+
+    def record(
+        self,
+        publisher: str,
+        topic: str,
+        current: int,
+        *,
+        running: bool,
+        before_start: bool,
+    ) -> None:
+        key = (publisher, topic)
+        previous = self._totals.get(key)
+        if before_start:
+            # /rosout and task events use different subscriptions. A startup
+            # total arriving late still belongs to startup, even if we've
+            # already displayed part of it as post-start loss.
+            old = self._startup_loss.get(key, 0)
+            if current > old:
+                self._startup_loss[key] = current
+                if key in self._poststart_keys:
+                    self.by_topic[topic] = max(
+                        0,
+                        self.by_topic.get(topic, 0) - (current - old),
+                    )
+                else:
+                    self._totals[key] = current
+            return
+        self._totals[key] = current
+        if not running:
+            return
+        self._poststart_keys.add(key)
+        if previous is None or current < previous:
+            increment = current
+        else:
+            increment = current - previous
+        self.by_topic[topic] = self.by_topic.get(topic, 0) + increment

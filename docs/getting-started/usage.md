@@ -3,7 +3,7 @@
 ## Building
 
 All builds happen inside the container; the `tt-*` wrappers handle that for you.
-`tt-build` takes a required component — `colcon`, `microros`, or `foxglove`:
+`tt-build` takes a required component — `colcon` or `microros`:
 
 ```bash
 tt-compose --profile='*' pull     # pull the prebuilt Docker images from Docker Hub
@@ -12,7 +12,6 @@ tt-build colcon                   # tabletop packages only (most common, after t
 tt-build colcon --clean-tabletop  # clean rebuild of tabletop packages
 tt-build colcon -p tabletop_rig   # one package + its dependencies
 tt-build microros                 # Teensy firmware (PlatformIO)
-tt-build foxglove                 # Foxglove MoveIt plugin (.foxe -> $TABLETOP_DIR)
 ```
 
 Run `tt-build colcon --all` the **first** time so the external modules (moveit2,
@@ -28,8 +27,8 @@ Services are grouped by Compose **profiles**. Bring up a whole session with
 
 | Profile | Brings up | Use case |
 | --- | --- | --- |
-| `sim` | mock UR, teensy-sim, flic-sim, eyelink-sim, rviz, foxglove, novnc | development with mock hardware |
-| `real` | ur, teensy, flic, eyelink, optitrack, flir, rviz, foxglove, novnc | real hardware |
+| `sim` | mock UR, teensy-sim, flic-sim, eyelink-sim, novnc | development with mock hardware |
+| `real` | ur, teensy, flic, eyelink, optitrack, flir, novnc | real hardware |
 
 ```bash
 # Simulation (most common for development)
@@ -66,8 +65,7 @@ Open the encrypted noVNC desktop (RViz, dashboards, and the UR simulator teach
 pendant) at <https://localhost:8080/vnc.html> (replacing 8080 with the
 `NOVNC_PORT` value in `.env`). From a laptop on the same network, replace
 `localhost` with the rig computer's IP address; for example,
-`https://RIG_HOST_IP:8080/vnc.html?autoconnect=true`. Connect Foxglove
-separately at `ws://localhost:8765`.
+`https://RIG_HOST_IP:8080/vnc.html?autoconnect=true`.
 
 `tt-env-gen` automatically creates a random noVNC login, a local certificate
 authority, a server certificate for the rig's current names/IP addresses, and
@@ -88,59 +86,6 @@ To replace a disclosed password, run `tt-novnc-security rotate-password` and
 then recreate the `novnc` container while no task is active. The web page and
 WebSocket accept TLS only and require HTTP authentication. The underlying VNC
 and X11 listeners are also authenticated; VNC is restricted to localhost.
-
-## Foxglove visualization
-
-The `foxglove` service exposes a [Foxglove](https://foxglove.dev/) WebSocket
-bridge at `ws://localhost:8765`. Open the Foxglove app (web or desktop), choose
-**Open connection → Foxglove WebSocket**, and enter that URL (replace the port
-if you changed `FOXGLOVE_PORT` in `setup.bash`). See the
-[Foxglove documentation](https://docs.foxglove.dev/docs) for the full
-visualization workflow.
-
-### Layout configs
-
-Foxglove lets you save and restore panel arrangements as **layout** JSON files.
-To import a layout:
-
-1. Open Foxglove (web or desktop) and connect to the WebSocket bridge.
-2. Click the **layout** icon (top-left panel selector) → **Import from file…**
-3. Select a `.json` layout file and confirm.
-
-Two sample layout JSON files have been provided in the `share/foxglove/`
-directory: `planning-scene-layout.json` and `cameras-layout.json`.
-The former includes a panel for the planning scene as well as six
-small panels for each Flir camera feed. The latter has the same
-six cameras but also a plotting panel to verify that the Teensy
-sync pulse is being seen on the camera meta-data topics.
-
-### MoveIt converter plugin (`.foxe`)
-
-To visualize MoveIt planning scenes, install the bundled Foxglove extension.
-Build and package it with:
-
-```bash
-tt-build foxglove                            # writes to $TABLETOP_DIR
-tt-build foxglove -o ~/plugins               # write into a directory (keeps the packaged name)
-tt-build foxglove -o ~/plugins/moveit.foxe   # write to a specific filename
-```
-
-This packages the `src/foxglove_moveit_msg_converter` extension and writes the
-resulting `.foxe` file to `$TABLETOP_DIR` (the repository root) by default, or to
-the `-o/--output` path — a directory (the plugin keeps its packaged name) or a
-path ending in `.foxe` (the plugin is renamed to it). Install it into the
-Foxglove app by opening the extensions settings and adding the local `.foxe`; see
-the
-[Foxglove extensions guide](https://docs.foxglove.dev/docs/visualization/extensions/introduction)
-for the exact steps for your Foxglove version.
-
-!!! warning "Keep Foxglove open and focused when a task starts"
-    The MoveIt planning scene is pushed as a burst of messages at task
-    initialisation.  If Foxglove is **not open and focused** (e.g. the browser
-    tab is backgrounded or the app is minimised) when the task starts, it will
-    miss those planning-scene updates and the 3-D scene will appear empty or
-    incomplete.  Re-open the connection **before** launching a task, or trigger
-    a scene refresh after connecting.
 
 ## Dev Container (VS Code)
 
