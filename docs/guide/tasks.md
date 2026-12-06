@@ -76,6 +76,13 @@ config is commented inline; the class definitions in
 tt-launch tasks task:=foraging_ordered robot_mode:=mock
 ```
 
+Ordered foraging dispatches the first pickup as usual, then starts the other
+arm's first trial no sooner than five seconds after that dispatch. This
+one-time stagger reduces the overlap of startup work while the cameras are
+recording. It does not change trajectory limits, safety checks, or later
+trial scheduling. Set `startup_pickup_stagger_s: 0` in the task kwargs to
+disable it for a comparison run. Randomized foraging defaults to no stagger.
+
 ### Preferred gaze calibration protocol
 
 Use `smooth_pursuit_sin_static_forward_five_gentle_turns` to collect training

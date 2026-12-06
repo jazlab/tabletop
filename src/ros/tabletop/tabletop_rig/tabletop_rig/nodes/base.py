@@ -399,7 +399,7 @@ class BaseNode(Node, LoggerMixin):
                 super().__init__("my_node")
     """
 
-    def guard_robot_dispatch(self) -> AbstractContextManager:
+    def guard_robot_dispatch(self, *, trajectory_group: str | None = None) -> AbstractContextManager:
         """Commander overrides this for robot commands, not emergency stops."""
         return nullcontext()
 

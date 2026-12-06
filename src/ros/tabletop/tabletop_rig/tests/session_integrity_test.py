@@ -132,6 +132,15 @@ def test_camera_metadata_and_eyelink_shortfalls_warn(tmp_path):
     assert "shortfall=2" in details["eyelink"]["detail"]
 
 
+def test_zero_teensy_messages_is_a_recording_error(tmp_path):
+    counts = _complete_counts()
+    counts["/teensy/sensor"] = 0
+    _write_metadata(tmp_path, counts)
+    report = build_session_report(tmp_path)
+    errors = {row["name"] for row in report["checks"] if row["level"] == "ERROR"}
+    assert "/teensy/sensor" in errors
+
+
 def test_archived_unmatched_camera_frames_are_reported(tmp_path):
     counts = _complete_counts()
     prefix = "/cam_sync/left_back_top_cam"

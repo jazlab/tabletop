@@ -31,6 +31,7 @@ from launch.actions import (
     Shutdown,
 )
 from launch.substitutions import (
+    EnvironmentVariable,
     LaunchConfiguration,
     LaunchLogDir,
     PathJoinSubstitution,
@@ -63,6 +64,22 @@ def declare_arguments():
             default_value="false",
             choices=["true", "false"],
             description="Use simulated time",
+        ),
+        DeclareLaunchArgument(
+            "archive_workers",
+            default_value=EnvironmentVariable(
+                "TABLETOP_FLIR_ARCHIVE_WORKERS", default_value="0"
+            ),
+            choices=[str(count) for count in range(9)],
+            description="Shared JPEG workers; 0 keeps the per-camera encoder",
+        ),
+        DeclareLaunchArgument(
+            "archive_reuse_jpeg",
+            default_value=EnvironmentVariable(
+                "TABLETOP_FLIR_REUSE_JPEG", default_value="0"
+            ),
+            choices=["0", "1", "false", "true"],
+            description="Reuse JPEG buffers on each camera's publisher (requires archive_workers=0)",
         ),
     ]
 
@@ -123,6 +140,12 @@ def launch_setup(context, *args, **kwargs):
     use_sim_time = (
         LaunchConfiguration("use_sim_time").perform(context).lower() == "true"
     )
+    archive_workers = int(LaunchConfiguration("archive_workers").perform(context))
+    archive_reuse_jpeg = LaunchConfiguration("archive_reuse_jpeg").perform(context) in (
+        "1", "true"
+    )
+    if archive_reuse_jpeg and archive_workers:
+        raise ValueError("archive_reuse_jpeg requires archive_workers=0")
 
     # Load the synchronized FLIR config.
     cfg_path = os.path.join(
@@ -161,9 +184,12 @@ def launch_setup(context, *args, **kwargs):
     )
     camera_poses = config.get("camera_poses", {})
 
-    # Top-level driver parameters: which sub-objects to instantiate, plus any
-    # driver-wide options from the yaml's `driver:` block.
-    driver_params: dict = {"cameras": cameras, "use_sim_time": use_sim_time}
+    driver_params: dict = {
+        "cameras": cameras,
+        "use_sim_time": use_sim_time,
+        "archive_workers": archive_workers,
+        "archive_reuse_jpeg": archive_reuse_jpeg,
+    }
 
     # Per-camera params (common merged with per-camera override).
     tf_nodes: list[Node] = []

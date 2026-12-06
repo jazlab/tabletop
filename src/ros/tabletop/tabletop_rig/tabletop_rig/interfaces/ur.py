@@ -22,6 +22,7 @@ from std_srvs.srv import Trigger
 from ur_dashboard_msgs.action import SetMode
 from ur_dashboard_msgs.msg import ProgramState, RobotMode, SafetyMode
 from ur_dashboard_msgs.srv import (
+    GetLoadedProgram,
     GetProgramState,
     GetRobotMode,
     GetSafetyMode,
@@ -363,6 +364,32 @@ class URInterface(BaseInterface):
             ),
         )
         return response.state
+
+    async def watchdog_confirm_stopped(self) -> bool:
+        """A successful stop request alone does not confirm a stopped program."""
+        future = self._stop_future
+        return (
+            future is not None and future.done() and not future.cancelled()
+            and future.exception() is None and future.result().success
+            and (await self._get_program_state()).state == ProgramState.STOPPED
+            and (await self._get_safety_mode()).mode == SafetyMode.NORMAL
+        )
+
+    async def watchdog_play(self, guard) -> None:
+        """Replay only External Control; never unlock or reset UR safety."""
+        loaded = await self.node.service_call_async(
+            srv_request=GetLoadedProgram.Request(),
+            srv_type=GetLoadedProgram,
+            srv_name=f"{self._dashboard_ns}/get_loaded_program",
+            timeout=2.0,
+        )
+        expected = self.param("program")
+        if loaded.program_name not in {expected, f"/programs/{expected}"}:
+            raise RuntimeError("Watchdog trial: loaded program differs from configured External Control")
+        await self.node.service_call_async(
+            srv_request=Trigger.Request(), srv_client=self._play_client,
+            dispatch_guard=guard, timeout=2.0,
+        )
 
     async def _wait_for_remote_control(
         self, timeout: Optional[float] = None

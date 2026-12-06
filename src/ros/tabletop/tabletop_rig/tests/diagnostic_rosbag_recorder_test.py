@@ -49,6 +49,18 @@ def test_eyelink_finalization_default_is_bounded_ninety_seconds(monkeypatch):
     assert diagnostic_rosbag_recorder._parse_args().eyelink_finalize_timeout == 90.0
 
 
+def test_task_closeout_is_session_specific_and_bounded(tmp_path):
+    from tabletop_rig.utils.task_session import write_session_json, wait_for_task_closeout
+    assert wait_for_task_closeout(tmp_path, timeout=0) is None
+    closeout = tmp_path / "task_closeout.json"
+    write_session_json(closeout, {"session_id": "old", "status": "finished"})
+    assert wait_for_task_closeout(tmp_path, timeout=0)["status"] == "wrong_session"
+    write_session_json(closeout, {"session_id": tmp_path.name, "status": "running"})
+    assert wait_for_task_closeout(tmp_path, timeout=0)["status"] == "ack_timeout"
+    write_session_json(closeout, {"session_id": tmp_path.name, "status": "finished"})
+    assert wait_for_task_closeout(tmp_path, timeout=0)["status"] == "finished"
+
+
 def test_eyelink_finalization_timeout_remains_overridable(monkeypatch):
     monkeypatch.setattr(sys, "argv", [
         "recorder", "--output", "/tmp/test_bag", "--eyelink-finalize-timeout", "120",

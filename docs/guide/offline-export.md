@@ -66,8 +66,16 @@ New bags use a single `/cam_sync/<camera>/archive_frame` channel per camera.
 Each message contains its JPEG, native frame ID, hardware clock, exposure-end
 Line3 state and validity flags. A frame with an invalid live timestamp is still
 exported. The video sidecar carries these native fields, even for duplicate
-header stamps. Do not treat a bag receive time, video PTS or header stamp as
-the exposure time.
+header stamps. `synchronized_timestamp_valid` means the live arrival-time
+estimator assigned a slot; a late callback around an estimator reset can be
+assigned the wrong slot even when this flag is true. The exporter preserves
+`header_stamp_ns`, not a corrected exposure time. Video playback timestamps
+and segment boundaries also derive from this header; the sidecar's
+`video_pts_us` is the pre-mux value and the current MKV stores millisecond
+ticks. Neither field is a frame identity or a reliable cross-stream join key.
+Decode in order within a segment and use `segment_frame_index` for frame
+lookup, exposure groups for camera-to-camera matching, and matched TTL edges
+to align the native clocks of different devices.
 
 For **legacy bags**, the launcher requires `--skip-unmatched-images` when nonempty
 `image_raw_unmatched` topics exist. This is an explicit omission of those image
@@ -105,18 +113,37 @@ no inferred group assignment. The original videos are never trimmed.
 
 The fitter checks continuity of camera IDs and adjacent native timestamps
 (within 10% of the nominal 120 Hz period); invalid metadata, gaps and clock
-resets break runs. It compares both polarities of multiple jittered pulses;
+resets break runs for direct matching. It compares both polarities of multiple jittered pulses;
 a transition sampled at exposure end may appear on adjacent captures.
 At least six edges in the overlap must agree to within one frame, more than
-two thirds exactly, with nonperiodic like-polarity intervals. Competing
-offsets or repeated epochs are not accepted. Uniqueness is tested **before**
-the exact-agreement cut: even a perfectly constant delay across jittered edges
-leaves neighboring offsets feasible under one-frame sampling uncertainty.
-In this case the tool deliberately emits no match. No assignments are extrapolated
-past the supporting edges. The paired native elapsed times must agree within
+two thirds exactly, with nonperiodic like-polarity intervals. From fits that
+pass these checks, the exporter selects the offset and reference run with the
+**most exact edge matches**. A perfect match can therefore beat neighboring
+offsets that are one frame off throughout. Equal support or two runs claiming
+the same reference frames leave the affected pairs ungrouped. Between two
+direct fits with the same offset, the fitter can carry that offset across a
+dropout when the positive frame ID jump agrees with native elapsed time and
+the Line3 state agrees wherever both cameras recorded the same frame. Clock
+resets and invalid metadata cannot be bridged. These matches are reported as
+`bridged` in the report. The paired native elapsed times for direct fits must agree within
 2.2 nominal periods (two oppositely shifted edge samples, allowing the 10%
 cadence tolerance) plus 1000 ppm drift; absolute camera clock origins are not
-compared. These are conservative rejection gates, not claims about measured
+compared.
+
+At the start and end of a recording, the exporter can extend a single
+unambiguous mapping up to five seconds past the outer exact TTL fits. It
+uses those exact edge pairs to estimate the relative rate of the two hardware
+clocks. The extension stays within the verified clock and frame-counter
+epochs, and stops at the first contradictory Line3 sample or when the
+drift-adjusted clock error exceeds one tenth of a frame period. A matching
+camera frame must actually exist; neither extension nor gap bridging creates
+frames. The CSV's `alignment_method` column distinguishes `ttl`,
+`gap_bridge`, `edge_clock`, and `reference` rows (blank when ungrouped).
+The report counts `edge_extended_frames` separately. For an offline
+comparison without edge extension, run the standalone matcher on a fresh
+output directory with `--no-edge-extension`.
+
+These are evidence checks, not claims about measured
 hardware skew. No TTL, entirely periodic pulses, short runs or
 ambiguous offsets can legitimately yield no groups. Inspect the per-camera
 counts of gaps, duplicate/reversed IDs, invalid metadata and fitted edges;
@@ -133,11 +160,25 @@ recorded schema, never rename a column to work around a mismatch. Comment
 edits alone do not invalidate a ROS message definition.
 
 The output contains `export_provenance.json`, timestamped logs and saved service
-state, and the worker's `export_manifest.json`. Before reporting success,
+state, and the worker's `export_manifest.json`. Use `export_complete.json` to
+identify a completed launcher export: it is published only after manifest
+validation, exposure grouping and the offline stream audit. Interrupted or
+failed exports retain an `EXPORT_INCOMPLETE` marker (an abrupt process or host
+kill can leave `EXPORT_IN_PROGRESS`). A native manifest alone does not mean the
+full workflow finished. Before reporting success,
 `tt-export` compares complete/succeeded/failed totals and every selected topic
 count against the original bag metadata. Deliberately omitted image counts are
 recorded separately. This is count validation, not a complete independent decode
 or CSV-content audit; retain the source and investigate any reported discrepancy.
+
+`stream_integrity.json` reports Teensy header-time gaps and separate OptiTrack
+received-counter and native-frame gaps, both for the whole recording and
+during the task when boundaries were recorded. The two OptiTrack gap counts
+can overlap and should not be added. New recorded runs also carry the
+effective `task_config.json` and `task_closeout.json`. The CSV for
+`/tabletop/task_detail` contains structured JSON records for each trial
+attempt, accepted response and recorded watchdog interruption; the original
+`/tabletop/task_event` topic remains available.
 
 Keep the terminal open; progress is printed approximately once a minute.
 Ctrl-C stops the export container before restoring acquisition services.
@@ -145,6 +186,9 @@ Rerun without `--output` for a fresh output path, or pass a **nonexistent**
 `--output` path. Neither old segments, manifests, partial files nor scratch
 spools are reused or overwritten. The workspace lock prevents concurrent
 launcher exports. The legacy Python `rosbag_to_csv` CLI is retired.
+Avoid resuming raw `unbag` CSVs: quoted log messages can contain newlines
+that the legacy resume counter treats as rows. Raw `unbag` can exit zero
+after a signal; check the native manifest or use `tt-export`.
 
 ## Measured performance (November 2026)
 

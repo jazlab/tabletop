@@ -41,6 +41,7 @@ Example:
 """
 
 import argparse
+import base64
 import json
 import os
 import tempfile
@@ -50,6 +51,7 @@ from collections import deque
 from copy import copy
 from dataclasses import asdict, dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import debugpy
@@ -234,6 +236,28 @@ def drain_eyelink_buffer(tracker: Any) -> tuple[list[Any], int, int]:
             continue
         samples.append(sample)
     return samples, non_sample_items, invalid_sample_items
+
+
+def _reserve_tracker_edf(session: Path) -> str:
+    """Reserve an 8-character EyeLink Host name across container restarts."""
+    capture = session / "eyelink_capture.json"
+    if capture.exists():
+        raise RuntimeError(f"EyeLink capture already reserved; check {capture}")
+    registry = session.parent / ".eyelink-edf-names"
+    registry.mkdir(exist_ok=True)
+    while True:
+        name = "T" + base64.b32encode(os.urandom(5)).decode("ascii")[:7] + ".edf"
+        try:
+            with (registry / name).open("x", encoding="utf-8") as marker:
+                marker.write(session.name + "\n")
+        except FileExistsError:
+            continue
+        break
+    with capture.open("x", encoding="utf-8") as report:
+        json.dump({"tracker_edf_name": name, "session_id": session.name}, report)
+        report.flush()
+        os.fsync(report.fileno())
+    return name
 
 
 class EyelinkMessageQueue:
@@ -733,12 +757,13 @@ class Eyelink(BaseNode):
     def _open_data_file(self) -> None:
         """Open an EDF data file on the Eyelink host PC.
 
-        Creates 'last.edf' on the Eyelink PC to store sample data.
+        Uses the session's reserved tracker filename (8-character EDF stem).
         Configures data collection parameters from node settings.
         """
         self.log("Opening data file")
-        edf_file_name = "last.edf"
-        self.tracker.openDataFile(edf_file_name)
+        result = self.tracker.openDataFile(self._tracker_edf_name)
+        if isinstance(result, int) and result != 0:
+            raise RuntimeError(f"EyeLink Host failed to open {self._tracker_edf_name}: {result}")
         self.tracker.sendCommand(
             "add_file_preamble_text 'RECORDED BY EyeLink ROS Node'"
         )
@@ -796,7 +821,9 @@ class Eyelink(BaseNode):
                 prefix=".edf-transfer-", dir=received_dir
             ) as staging:
                 temporary_path = os.path.join(staging, "last.edf")
-                result = self.tracker.receiveDataFile("last.edf", temporary_path)
+                result = self.tracker.receiveDataFile(
+                    getattr(self, "_tracker_edf_name", "last.edf"), temporary_path
+                )
                 if isinstance(result, int) and result < 0:
                     raise RuntimeError(f"EDF transfer returned {result}")
                 size = os.path.getsize(temporary_path)
@@ -828,6 +855,7 @@ class Eyelink(BaseNode):
             "status": "error" if error else "complete",
             "error": error,
             "edf_path": edf_path,
+            "tracker_edf_name": getattr(self, "_tracker_edf_name", None),
             "edf_saved": bool(edf_path and os.path.isfile(edf_path)),
             "stats": stats,
             "csv_conversion_report": os.path.join(
@@ -939,6 +967,11 @@ class Eyelink(BaseNode):
                     f"{self._last_finalization_error}"
                 )
 
+            if not self.simulate and session_dir is not None:
+                # Reserve durably before asking the Host PC to open a file.
+                # A fresh process opening a different session cannot overwrite
+                # a previous session's untransferred EDF.
+                self._tracker_edf_name = _reserve_tracker_edf(Path(session_dir))
             try:
                 if not self.simulate:
                     if session_dir is not None:
@@ -1495,7 +1528,19 @@ class Eyelink(BaseNode):
             if self.stop_sample_retrieval_event.is_set():
                 break
 
+        def report_source_loss() -> None:
+            self.log(
+                f"[EYELINK_SOURCE] received={stats.samples} "
+                f"missing={stats.estimated_missing_samples} "
+                f"discontinuities={stats.timestamp_discontinuities}"
+            )
+
+        next_source_report = time.monotonic()
         while not self.stop_sample_retrieval_event.is_set():
+            now = time.monotonic()
+            if now >= next_source_report:
+                report_source_loss()
+                next_source_report = now + 1.0
             if self.simulate:
                 start_time = self.ros_time()
                 msg = self.generate_simulated_msg(min_pos, max_pos)
@@ -1534,6 +1579,7 @@ class Eyelink(BaseNode):
         if not self.simulate:
             drain_available_samples()
         flush_batch_if_due(force=True)
+        report_source_loss()
 
         severity = (
             "WARN"

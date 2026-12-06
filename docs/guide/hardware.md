@@ -120,11 +120,75 @@ and recorder can sustain 720 frames/s under experiment load.
 Lifetime counters reset when the camera object is recreated. Recent interval
 peaks reset when logged. SDK and driver snapshots are collected sequentially,
 so counts can differ transiently by in-flight frames. The counters themselves
-use the existing queue mutex. The acquisition callback owns the pixel copy;
-color conversion and JPEG compression run on the per-camera publisher thread.
-Publishing timing adds two thread CPU-clock
+use the existing queue mutex. The acquisition callback owns the pixel copy.
+By default color conversion and JPEG compression run on the per-camera publisher
+thread. Publishing timing adds two thread CPU-clock
 reads and a short counter update per frame. Unit tests cover independent loss
 counters, unmatched archival outcomes and interval-versus-lifetime peaks.
+
+### Reusable per-camera FLIR JPEG encoder (opt-in)
+
+The normal camera build includes the reusable codec; no temporary overlay is
+needed. It keeps one worker per camera and reuses the libjpeg-turbo codec and
+scratch buffers. It leaves the configured resolution, frame rate, JPEG
+quality, queue size, and bundled native metadata unchanged. The OpenCV path
+remains the default. Rebuild both FLIR driver packages together before
+switching to this mode.
+
+While the rig is idle, set `TABLETOP_FLIR_REUSE_JPEG=1` and
+`TABLETOP_FLIR_ARCHIVE_WORKERS=0` in the TableTop `.env`, then recreate only the
+FLIR service. Or try it without a persistent `.env` change:
+
+```bash
+TABLETOP_FLIR_REUSE_JPEG=1 TABLETOP_FLIR_ARCHIVE_WORKERS=0 \
+  docker compose up -d --no-deps --force-recreate flir
+```
+
+The equivalent ROS launch argument is `archive_reuse_jpeg:=true`. A direct
+libjpeg-turbo build with BGR support is required; invalid combinations are
+rejected at startup rather than silently switching encoders. The driver reports
+`reuse_jpeg=1` in `[FLIR_PIPELINE]`. Set `TABLETOP_FLIR_REUSE_JPEG=0` and recreate
+FLIR to return to the original encoder. A short stationary NAS comparison
+recorded 133,922 frames without drops using this codec; a longer moving run
+still had occasional full-queue drops, so the setting is not a lossless guarantee.
+
+### Shared FLIR JPEG workers (opt-in)
+
+With no session or robot motion active, recreate **only** the FLIR service to
+enable or disable the shared JPEG workers. The two FLIR driver packages must
+be rebuilt first. The Compose default is `0` (the existing per-camera encoder).
+
+```bash
+TABLETOP_FLIR_REUSE_JPEG=0 TABLETOP_FLIR_ARCHIVE_WORKERS=8 \
+  docker compose up -d --no-deps --force-recreate flir
+# Roll back to the original per-camera encoder:
+TABLETOP_FLIR_REUSE_JPEG=0 TABLETOP_FLIR_ARCHIVE_WORKERS=0 \
+  docker compose up -d --no-deps --force-recreate flir
+```
+
+Workers use the unchanged OpenCV encoder, resolution and JPEG quality. The
+publisher for each camera still decides timestamps and publishes in native
+frame order. Work awaiting encoding, actively being encoded, or already
+encoded but waiting for an older exposure all counts toward the original
+per-camera queue plus its one publishing slot. An encoding failure is logged
+as an `archive_drop`; it does not block the rest of that camera's stream.
+`shared_archive_workers=1` in `[FLIR_PIPELINE]` indicates the mode is enabled;
+the startup log reports the actual worker count. In this mode publisher wall
+time includes any wait at the queue head; worker color/JPEG CPU time is added
+to the publisher-thread CPU total. The individual `[FLIR_STAGE]` measurements
+continue to measure each stage where it runs.
+
+Qualify with six-camera NAS recording and normal experimental lighting before
+using the pool for full tasks. Compare source queue drops, saved frame IDs,
+Teensy receipt gaps, and controller loop overruns. A successful recording with
+both arms stationary does not establish controller performance during motion.
+In the 2026-12-05 stationary A/B and B/A tests (about 84 recorded seconds
+per mode), the pool eliminated driver queue drops. One pool trial still lost
+69 camera frames in a DDS burst at recorder startup; the other saved every
+frame in the observed native-ID spans. The baseline lost 138 frames at the
+driver queue. The idle controller reported 14 overruns with the pool versus
+4 without it during the saved recordings. Leave the pool off for normal use
+on this rig unless a later qualification rules out this timing regression.
 
 For load diagnosis, compare camera counters with `/proc/<pid>/task/*/schedstat`,
 CPU utilization, recorder losses and NAS network throughput. Keep simulations

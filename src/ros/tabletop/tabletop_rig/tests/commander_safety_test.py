@@ -2101,6 +2101,31 @@ def test_trial_restart_is_bounded_and_does_not_blacklist_object():
     )
 
 
+def test_retract_failure_does_not_replay_accepted_response():
+    task = object.__new__(_MinimalObjectTask)
+    task._commander = MagicMock(rig_safety_faulted=False)
+    task.log = MagicMock()
+    feedback = SimpleNamespace(timeout=False, reaction_time=0.24)
+
+    async def run_once(_spec):
+        task._commit_behavior(feedback, response_time_s=12.24)
+        raise _planning_trial_exit("retract", reached_presentation=True)
+
+    task._run_one_trial_attempt = AsyncMock(side_effect=run_once)
+    spec = SimpleNamespace(trial_number=21, group_name="left_manipulator", object_id="small_object_11")
+    assert asyncio.run(task._run_one_trial(spec)) is feedback
+    task._run_one_trial_attempt.assert_awaited_once()
+    assert task._commander.publish_task_event.call_args.args[0] == task_events.TRIAL_COMPLETED
+    records = task._commander.publish_task_detail.call_args_list
+    assert [row.args[0] for row in records] == [
+        "attempt_started", "behavior_response", "attempt_ended",
+    ]
+    assert len({row.kwargs["attempt_id"] for row in records}) == 1
+    assert records[1].kwargs["reaction_time_s"] == 0.24
+    assert records[2].kwargs["status"] == "post_behavior_failure"
+
+
+
 def test_return_failure_after_presentation_is_not_an_object_miss():
     task = object.__new__(_MinimalObjectTask)
     task._run_one_trial_attempt = AsyncMock(

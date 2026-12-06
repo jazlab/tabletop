@@ -172,6 +172,8 @@ services:
       - "video"
     environment:
       - TABLETOP_FLIR_CPU_SET=$TABLETOP_FLIR_CPU_SET
+      - TABLETOP_FLIR_ARCHIVE_WORKERS=${TABLETOP_FLIR_ARCHIVE_WORKERS:-0}
+      - TABLETOP_FLIR_REUSE_JPEG=${TABLETOP_FLIR_REUSE_JPEG:-0}
     # gosu rebuilds supplementary groups from /etc/group while dropping from
     # root to mules, so make the Docker-provided video group explicit first.
     entrypoint:

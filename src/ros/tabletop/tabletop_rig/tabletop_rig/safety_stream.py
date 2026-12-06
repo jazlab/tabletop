@@ -24,6 +24,7 @@ class SafetyStreamDeadline:
         self._sequence = 0
         self._clear = False
         self._limit = timeout
+        self._trial_enabled = False
         self._inhibited = False
         self._armed = False
         self._failure: str | None = None
@@ -63,6 +64,7 @@ class SafetyStreamDeadline:
             if self._armed:
                 raise RuntimeError("Safety stream is already armed")
             self._inhibited = inhibited
+            self._trial_enabled = False
             self._limit = (
                 INHIBITED_STARTUP_SECONDS if inhibited else self.timeout
             )
@@ -103,6 +105,39 @@ class SafetyStreamDeadline:
         with self._lock:
             self._armed = False
             self._lock.notify_all()
+
+    def use_trial_deadline(self, timeout: float) -> None:
+        """Change only the receipt watchdog; the ordinary clear gate stays strict."""
+        with self._lock:
+            if not self._armed or self._inhibited or self._check(self._clock()):
+                raise RuntimeError("Cannot start watchdog trial on an unsafe stream")
+            self._limit = timeout
+            self._trial_enabled = True
+            self._lock.notify_all()
+
+    def finish_trial_hold(self) -> None:
+        """Caller must hold dispatch inhibited until independent evidence passes."""
+        with self._lock:
+            if (
+                not self._armed or not self._trial_enabled
+                or self._inhibited or self._failure is None
+            ):
+                raise RuntimeError("No armed watchdog trial hold to finish")
+            if self._clock() - self._last >= self.timeout:
+                raise RuntimeError("Sensor stale at watchdog handoff")
+            self._failure = None
+            # Clear this outage, not the opt-in receipt limit. The handoff
+            # above still requires the normal (stricter) receipt freshness.
+            self._lock.notify_all()
+
+    def wait_for_trial_rearm(self, failure: str) -> None:
+        """Wait for this latch to clear, change to a new outage, or disarm."""
+        with self._lock:
+            # Each latched outage is a distinct object, even when consecutive
+            # outages format to the same displayed duration.
+            self._lock.wait_for(
+                lambda: not self._armed or self._failure is not failure
+            )
 
     def failure(self) -> str | None:
         with self._lock:

@@ -32,6 +32,7 @@ import pickle
 import threading
 import traceback
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from copy import copy
 from enum import IntEnum
 from glob import glob
@@ -82,6 +83,19 @@ from tabletop_rig.utils.ros import (
 )
 
 _PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
+
+
+def contained_storage_motion(coro_fn):
+    """Mark only the mount fetch/return implementation, including nested uses."""
+    @functools.wraps(coro_fn)
+    async def wrapper(self, *args, **kwargs):
+        scope = getattr(self, "_watchdog_storage_scope", None)
+        if scope is None:
+            return await coro_fn(self, *args, **kwargs)
+        async with scope(self.group_name):
+            return await coro_fn(self, *args, **kwargs)
+
+    return wrapper
 
 
 class ManipulationState(IntEnum):
@@ -363,6 +377,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         simulate: bool,
         parameter_fallback_prefix: Optional[str] = None,
         execution_shutdown_requested: threading.Event | None = None,
+        watchdog_storage_scope: Callable[[str], AbstractAsyncContextManager] | None = None,
     ):
         """Initializes the ObjectInterface"""
         super().__init__(
@@ -375,6 +390,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         )
 
         self._simulate = simulate
+        self._watchdog_storage_scope = watchdog_storage_scope
 
         self._init_reachable_indices()
 
@@ -1322,6 +1338,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             cache_trajectories=True,
         )
 
+    @contained_storage_motion
     async def _fetch_object_impl(
         self,
         object_id: str,
@@ -1471,7 +1488,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         self._presentation_region_active.clear()
 
     async def _leave_presentation_region_impl(
-        self, object_id: str, *, cache_trajectories: bool
+        self, object_id: str, *, cache_trajectories: bool, fresh_plan=False
     ) -> None:
         """Move to the fetched-side pose and end the presentation safety scope."""
         goal = self._get_state_goal(ManipulationState.NEEDS_RESET, object_id)
@@ -1480,6 +1497,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             await self.plan_and_execute(
                 goal=goal,
                 cache_trajectories=cache_trajectories,
+                **({"use_cache": False} if fresh_plan else {}),
             )
         else:
             velocity_scaling_factor = float(
@@ -1497,6 +1515,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             await self.plan_and_execute(
                 PlanRequest(
                     goal=goal,
+                    use_cache=not fresh_plan,
                     velocity_scaling_factor=velocity_scaling_factor,
                     acceleration_scaling_factor=(
                         acceleration_scaling_factor
@@ -1511,7 +1530,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         self._manipulation_state = ManipulationState.NEEDS_RESET
 
     async def _present_object_impl(
-        self, object_id: str, *, cache_trajectories=True
+        self, object_id: str, *, cache_trajectories=True, fresh_plan=False
     ):
         self.log(f"Presenting object {object_id}")
 
@@ -1539,6 +1558,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 await self.plan_and_execute(
                     goal=goal,
                     cache_trajectories=cache_trajectories,
+                    **({"use_cache": False} if fresh_plan else {}),
                 )
             else:
                 velocity_scaling_factor = float(
@@ -1556,6 +1576,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 await self.plan_and_execute(
                     PlanRequest(
                         goal=goal,
+                        use_cache=not fresh_plan,
                         velocity_scaling_factor=velocity_scaling_factor,
                         acceleration_scaling_factor=(
                             acceleration_scaling_factor
@@ -1564,6 +1585,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     cache_trajectories=cache_trajectories,
                 )
         except PlanningError:
+            if fresh_plan:
+                # An interrupted approach may still occupy the region.
+                raise
             # Planning failures happen before execution, so the arm is still
             # at its fetched-side pose and the region can be released. Keep
             # the lease for every execution error: motion may have begun, and
@@ -1586,7 +1610,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         self._manipulation_state = next_state
 
     async def _unpresent_object_impl(
-        self, object_id: str, *, cache_trajectories=True
+        self, object_id: str, *, cache_trajectories=True, fresh_plan=False
     ):
         self.log(f"Unpresenting object {object_id}")
 
@@ -1606,7 +1630,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 )
 
         await self._leave_presentation_region_impl(
-            object_id, cache_trajectories=cache_trajectories
+            object_id, cache_trajectories=cache_trajectories,
+            **({"fresh_plan": True} if fresh_plan else {}),
         )
 
     async def _reset_object_impl(
@@ -1704,6 +1729,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         if len(cache_kwargs) > 0:
             self.cache_trajectories(cache_kwargs)
 
+    @contained_storage_motion
     async def _return_object_impl(
         self,
         object_id: str,
@@ -2386,7 +2412,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         )
 
     @validate_and_lock
-    async def present_object(self, object_id: str, *, cache_trajectories=True):
+    async def present_object(self, object_id: str, *, cache_trajectories=True, fresh_plan=False):
         """Move fetched object to presentation pose (FETCHED → PRESENTED).
 
         Acquires exclusive presentation region lock, moves to presentation
@@ -2407,12 +2433,13 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 lock not released.
         """
         await self._present_object_impl(
-            object_id, cache_trajectories=cache_trajectories
+            object_id, cache_trajectories=cache_trajectories,
+            **({"fresh_plan": True} if fresh_plan else {}),
         )
 
     @validate_and_lock
     async def unpresent_object(
-        self, object_id: str, *, cache_trajectories=True
+        self, object_id: str, *, cache_trajectories=True, fresh_plan=False
     ):
         """Return presented object to fetch pose (PRESENTED → NEEDS_RESET).
 
@@ -2432,7 +2459,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 lock not released.
         """
         await self._unpresent_object_impl(
-            object_id, cache_trajectories=cache_trajectories
+            object_id, cache_trajectories=cache_trajectories,
+            **({"fresh_plan": True} if fresh_plan else {}),
         )
 
     @validate_and_lock

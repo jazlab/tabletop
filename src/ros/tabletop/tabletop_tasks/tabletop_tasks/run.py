@@ -30,6 +30,7 @@ import asyncio
 import importlib
 import os
 import time
+import uuid
 from copy import deepcopy
 from pathlib import Path
 
@@ -38,22 +39,33 @@ from tabletop_interfaces.msg import TaskEvent
 from tabletop_rig import task_events
 from tabletop_rig.nodes import Commander
 from tabletop_rig.utils.recording_gate import wait_for_recording_gate
+from tabletop_rig.utils.task_session import (
+    TASK_CLOSEOUT, TASK_CONFIG, code_revision, write_session_json,
+)
 
 from tabletop_py.utils.common import yaml_dump_string
 from tabletop_tasks.tasks.base import BaseTask
 
 
-def _current_session_id() -> str:
-    """Return the recorder session directory name when one is available."""
-    bag_root = os.environ.get("ROS_BAG_DIR")
-    if bag_root:
-        latest = Path(bag_root) / "latest"
-        try:
-            if latest.exists():
-                return latest.resolve().name
-        except OSError:
-            pass
-    return time.strftime("task_%Y-%m-%d_%H-%M-%S")
+def _current_session_id(session_dir: Path | None = None) -> str:
+    """An unrecorded task never inherits the previous bag's identity."""
+    if session_dir is not None:
+        return session_dir.name
+    return f"{time.strftime('task_%Y-%m-%d_%H-%M-%S')}_{uuid.uuid4().hex[:12]}"
+
+
+def _start_session_metadata(session_dir, session_id, config_file, config, preflight, watchdog):
+    write_session_json(session_dir / TASK_CONFIG, {
+        "session_id": session_id,
+        "source_yaml": Path(config_file).name,
+        "code_revision": code_revision(),
+        "effective_config": config,
+        "manipulation_preflight": preflight,
+        "watchdog_recovery_test": watchdog,
+    })
+    write_session_json(session_dir / TASK_CLOSEOUT, {
+        "session_id": session_id, "status": "running",
+    })
 
 
 async def run_tasks(commander: Commander, config_file: str) -> None:
@@ -85,6 +97,12 @@ async def run_tasks(commander: Commander, config_file: str) -> None:
     # Only a standalone right-arm smooth-pursuit run can start across the
     # virtual wall. Other tasks still validate against the normal scene.
     tasks = config["tasks"]
+    watchdog_trial = os.environ.get("TABLETOP_WATCHDOG_RECOVERY_TEST") == "true"
+    if watchdog_trial and (
+        os.environ.get("TABLETOP_REQUIRE_FLIR_PREFLIGHT") != "true"
+        or len(tasks) != 1 or tasks[0]["class"] != "ForagingTask"
+    ):
+        raise ValueError("Watchdog recovery test requires one recorded ForagingTask")
     allow_pursuit_wall = (
         len(tasks) == 1
         and tasks[0]["class"] == "SmoothPursuitTask"
@@ -101,8 +119,10 @@ async def run_tasks(commander: Commander, config_file: str) -> None:
 
     check_start_pose()
     receipt = None
+    session_dir = None
     if os.environ.get("TABLETOP_REQUIRE_FLIR_PREFLIGHT") == "true":
         receipt = await wait_for_recording_gate(commander.log)
+        session_dir = receipt.path.resolve(strict=True).parent
     commander.raise_if_rig_safety_faulted()
     if os.environ.get("TABLETOP_REQUIRE_EYELINK_RECORDER") == "true":
         eyelink_timeout = float(
@@ -166,13 +186,21 @@ async def run_tasks(commander: Commander, config_file: str) -> None:
     if receipt is not None:
         await asyncio.to_thread(receipt.require_unchanged)
     commander.raise_if_rig_safety_faulted()
-    await commander.set_sync_pulses(enable=True)
-    commander.publish_task_event(
-        TaskEvent.TASK_STARTED,
-        session_id=_current_session_id(),
-    )
+    if watchdog_trial:
+        commander.arm_watchdog_trial()
+    session_id = _current_session_id(session_dir)
+    if session_dir is not None:
+        await asyncio.to_thread(
+            _start_session_metadata, session_dir, session_id, config_file,
+            config, preflight_config, watchdog_trial,
+        )
+    sync_disabled = False
     outcome = task_events.TASK_FAILED
     try:
+        if receipt is not None:
+            receipt.require_unchanged()
+        await commander.set_sync_pulses(enable=True)
+        commander.publish_task_event(TaskEvent.TASK_STARTED, session_id=session_id)
         for task_config in config["tasks"]:
             task: BaseTask = getattr(
                 task_module,
@@ -190,6 +218,7 @@ async def run_tasks(commander: Commander, config_file: str) -> None:
     finally:
         try:
             await commander.set_sync_pulses(enable=False)
+            sync_disabled = True
         except asyncio.CancelledError:
             if outcome == task_events.TASK_COMPLETED:
                 outcome = task_events.TASK_CANCELLED
@@ -200,8 +229,19 @@ async def run_tasks(commander: Commander, config_file: str) -> None:
         finally:
             if commander.rig_safety_faulted:
                 outcome = task_events.TASK_FAILED
-            commander.publish_task_event(outcome)
+            commander.publish_task_event(outcome, session_id=session_id)
             commander.publish_task_event(TaskEvent.TASK_ENDED)
+            if session_dir is not None:
+                try:
+                    acknowledged = await commander.acknowledge_task_events()
+                    await asyncio.to_thread(
+                        write_session_json, session_dir / TASK_CLOSEOUT,
+                        {"session_id": session_id, "status": "finished",
+                         "outcome": outcome, "sync_disable_acknowledged": sync_disabled,
+                         "task_events_dds_acknowledged": acknowledged},
+                    )
+                except Exception as exc:
+                    commander.log(f"Task closeout could not be verified: {exc}", severity="WARN")
 
 
 # The generic Commander runner otherwise keeps its normal strict startup.

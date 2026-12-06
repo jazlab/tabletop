@@ -198,6 +198,11 @@ def test_only_original_services_restored_after_export_or_interrupt(
             export.run_export(plan)
     else:
         assert export.run_export(plan) == (130 if mode == "interrupt" else 0)
+    assert (plan.output / "export_complete.json").is_file() == (
+        mode == "success"
+    )
+    assert (plan.output / "EXPORT_INCOMPLETE").is_file() == (mode != "success")
+    assert not (plan.output / "EXPORT_IN_PROGRESS").exists()
     assert calls[0] == ["docker", "stop", "--timeout", "30", "running-id"]
     assert calls[-1] == ["docker", "start", "running-id"]
     if mode == "interrupt":

@@ -1,6 +1,7 @@
 """An EDF belongs to the named recording, not its sample subscribers."""
 
 import json
+import re
 import threading
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -25,7 +26,7 @@ def capture(tmp_path, monkeypatch):
     tracker.startRecording.return_value = 0
 
     def receive(name, destination):
-        assert name == "last.edf"
+        assert name == tracker.openDataFile.call_args.args[0]
         return Path(destination).write_bytes(b"full recording")
 
     tracker.receiveDataFile.side_effect = receive
@@ -89,7 +90,9 @@ def test_probe_exit_and_mid_run_disconnect_do_not_split_edf(capture):
     matched(node)
     matched(node, "rosbag2_recorder", "viewer")
     assert node._retrieving
-    node.tracker.openDataFile.assert_called_once_with("last.edf")
+    reserved = json.loads((session_dir / "eyelink_capture.json").read_text())
+    assert re.fullmatch(r"[A-Z2-7]{8}\.edf", reserved["tracker_edf_name"])
+    node.tracker.openDataFile.assert_called_once_with(reserved["tracker_edf_name"])
     node.tracker.startRecording.assert_called_once_with(1, 0, 1, 0)
     node.tracker.stopRecording.assert_not_called()
     assert not (session_dir / "eyelink_received/last.edf").exists()
@@ -102,6 +105,28 @@ def test_probe_exit_and_mid_run_disconnect_do_not_split_edf(capture):
     assert json.loads((session_dir / "eyelink_integrity.json").read_text())["edf_saved"]
     node._queue_csv_conversion.assert_called_once()
     assert not call(node, True).success
+
+
+def test_failed_edf_transfer_survives_node_restart(capture):
+    node, old = capture
+    assert call(node, True).success
+    name = node.tracker.openDataFile.call_args.args[0]
+    node.tracker.receiveDataFile.side_effect = RuntimeError("transfer failed")
+    assert not call(node, False).success
+    assert json.loads((old / "eyelink_integrity.json").read_text())["tracker_edf_name"] == name
+    # The next process has no in-memory error or active-session state.
+    node._last_finalization_error = None
+    node._active_session_dir = None
+    node._finished_session_name = None
+    assert not call(node, True).success  # Same session still protected.
+    new = old.with_name("session_new")
+    new.mkdir()
+    latest = Path(node.session_bag_dir)
+    latest.unlink()
+    latest.symlink_to(new)
+    assert call(node, True, name=new.name).success
+    assert node.tracker.openDataFile.call_args.args[0] != name
+    assert (old.parent / ".eyelink-edf-names" / name).is_file()
 
 
 def test_live_gaze_neither_needs_nor_overwrites_edf(capture):

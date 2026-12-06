@@ -87,6 +87,12 @@ def declare_arguments():
             description="Record rosbag?",
         ),
         DeclareLaunchArgument(
+            "watchdog_recovery_test",
+            default_value="false",
+            choices=["true", "false"],
+            description="Supervised recorded foraging test; independent safeguards required",
+        ),
+        DeclareLaunchArgument(
             "rosbag_log_level",
             default_value="INFO",
             description="ROS bag log level",
@@ -142,6 +148,10 @@ def generate_launch_description():
             SetEnvironmentVariable(
                 name="TABLETOP_REQUIRE_EYELINK_RECORDER",
                 value=LaunchConfiguration("rosbag"),
+            ),
+            SetEnvironmentVariable(
+                name="TABLETOP_WATCHDOG_RECOVERY_TEST",
+                value=LaunchConfiguration("watchdog_recovery_test"),
             ),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(

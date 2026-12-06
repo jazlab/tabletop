@@ -1,6 +1,7 @@
 """Regression tests for task-scoped synchronization pulses."""
 
 import asyncio
+import json
 import os
 import time
 from types import SimpleNamespace
@@ -48,6 +49,9 @@ class FakeCommander:
     def publish_task_event(self, event_type: int, **kwargs) -> None:
         self.task_events.append((event_type, kwargs))
 
+    async def acknowledge_task_events(self) -> bool:
+        return True
+
     def log(self, *_args, **_kwargs) -> None:
         pass
 
@@ -56,6 +60,48 @@ def _write_config(tmp_path) -> str:
     config = tmp_path / "task.yaml"
     config.write_text("tasks:\n  - class: FakeTask\n    kwargs: {}\n")
     return str(config)
+
+
+def test_unrecorded_run_does_not_reuse_latest(tmp_path, monkeypatch):
+    from tabletop_tasks.run import _current_session_id
+    (tmp_path / "old_session").mkdir()
+    (tmp_path / "latest").symlink_to(tmp_path / "old_session")
+    monkeypatch.setenv("ROS_BAG_DIR", str(tmp_path))
+    first, second = _current_session_id(), _current_session_id()
+    assert first.startswith("task_") and first != second
+
+
+def test_recorded_task_persists_effective_config_and_closeout(tmp_path, monkeypatch):
+    session = tmp_path / "session_latest"
+    session.mkdir()
+    ready = session / "flir_preflight.yaml"
+    ready.write_text("status: PASS\n")
+    monkeypatch.setenv("TABLETOP_REQUIRE_FLIR_PREFLIGHT", "true")
+    async def mocked_gate(_log):
+        return SimpleNamespace(path=ready, require_unchanged=lambda: None)
+    monkeypatch.setattr("tabletop_tasks.run.wait_for_recording_gate", mocked_gate)
+    monkeypatch.setattr("tabletop_tasks.run.code_revision", lambda: "test-revision")
+    config = _write_config(tmp_path)
+
+    class FakeTask:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self):
+            assert json.loads((session / "task_closeout.json").read_text())["status"] == "running"
+
+    with patch("tabletop_tasks.run.importlib.import_module", return_value=SimpleNamespace(FakeTask=FakeTask)):
+        commander = FakeCommander()
+        asyncio.run(run_tasks(commander, config))
+    manifest = json.loads((session / "task_config.json").read_text())
+    assert manifest["code_revision"] == "test-revision"
+    assert manifest["effective_config"]["tasks"][0]["class"] == "FakeTask"
+    closeout = json.loads((session / "task_closeout.json").read_text())
+    assert closeout == {
+        "session_id": session.name, "status": "finished",
+        "outcome": task_events.TASK_COMPLETED, "sync_disable_acknowledged": True,
+        "task_events_dds_acknowledged": True,
+    }
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 from tabletop_interfaces.msg import TaskEvent
+from tabletop_rig.nodes import session_dashboard as dashboard
 from tabletop_rig.nodes.session_dashboard import (
     CAMERAS,
     HEIGHT,
@@ -96,6 +97,112 @@ def test_session_metrics_persist_until_next_start(tmp_path):
     assert fresh.session_id == "session-2"
     assert fresh.trial_count == 0
     assert not path.exists()
+
+
+@pytest.mark.parametrize("logger", ["cam_sync", "rig_namespace.cam_sync", CAMERAS[0]])
+def test_cumulative_source_and_dds_loss_are_added_in_one_visible_cell(
+    tmp_path, monkeypatch, logger
+):
+    path = tmp_path / "health.json"
+    state = SessionHealthState(path)
+    camera = CAMERAS[0]
+    topic = f"/cam_sync/{camera}/archive_frame"
+
+    def report(stamp, received, drops, failures=0):
+        state.record_source_log(
+            f"[FLIR_PIPELINE] camera={camera} callbacks={received} "
+            f"queue_dropped={drops} publish_failed={failures} sdk_skipped=400",
+            stamp,
+            logger,
+        )
+
+    report(99.0, 1000, 20, 1)
+    state.record_transport_log(
+        f"Messages lost on transport layer for topic '{topic}'. Total lost: 5"
+    )
+    # The camera update can reach the dashboard before the task-start event.
+    report(104.0, 1500, 24, 2)
+    state.record_event(_event(TaskEvent.TASK_STARTED, 100.0))
+    report(
+        114.0, 2600, 30, 2
+    )  # No 109s update, yet all increments are present.
+    report(
+        110.0, 2100, 28, 2
+    )  # Old message cannot reset/double count the tally.
+    state.record_transport_log(
+        f"Messages lost on transport layer for topic '{topic}'. Total lost: 7"
+    )
+    state.record_event(_event(TASK_COMPLETED, 114.9))
+    state.record_event(_event(TaskEvent.TASK_ENDED, 115.0))
+    report(119.0, 3100, 35)
+    snapshot = SessionHealthState(path).snapshot()
+    assert snapshot.rows[camera].transport_lost == 2
+    assert snapshot.rows[camera].source_lost == 11
+    assert not snapshot.rows[camera].source_incomplete
+    calls = []
+    monkeypatch.setattr(
+        dashboard,
+        "_text",
+        lambda _canvas, text, pos, *args: calls.append((text, pos)),
+    )
+    render_dashboard(snapshot)
+    assert ("13", (900, 398 + 5 * 50 + 30)) in calls
+    assert all("exact" not in label for label, _ in calls)
+
+
+def test_camera_source_report_requires_known_camera_and_matching_publisher():
+    fields = "callbacks=100 queue_dropped=7 publish_failed=0"
+    good_report = f"[FLIR_PIPELINE] camera={CAMERAS[0]} {fields}"
+    for publisher in ("cam_sync", "sync_cam_driver"):
+        assert dashboard.parse_source_loss(good_report, publisher, 1.0, CAMERAS)[0] == CAMERAS[0]
+    assert dashboard.parse_source_loss(good_report, "unrelated", 1.0, CAMERAS) is None
+    assert dashboard.parse_source_loss(good_report, CAMERAS[1], 1.0, CAMERAS) is None
+    assert dashboard.parse_source_loss(
+        f"[FLIR_PIPELINE] camera=unknown {fields}", "cam_sync", 1.0, CAMERAS
+    ) is None
+
+
+def test_source_loss_without_baseline_is_partial_and_restart_is_not_a_negative_delta(
+    tmp_path,
+):
+    state = SessionHealthState(tmp_path / "health.json")
+    state.record_event(_event(TaskEvent.TASK_STARTED, 100.0))
+    # The first report of a lifetime total is not all from this session.
+    state.record_source_log(
+        "[EYELINK_SOURCE] received=9000 missing=12 discontinuities=0",
+        101.0,
+        "eyelink",
+    )
+    state.record_source_log(
+        "[EYELINK_SOURCE] received=10000 missing=16 discontinuities=0",
+        102.0,
+        "eyelink",
+    )
+    state.record_source_log(
+        "[EYELINK_SOURCE] received=200 missing=2 discontinuities=0",
+        103.0,
+        "eyelink",
+    )
+    state.record_source_log(
+        "[OPTITRACK_SOURCE] received=10 missing=0 discontinuities=0",
+        100.5,
+        "optitrack_driver",
+    )
+    state.record_source_log(
+        "[OPTITRACK_SOURCE] received=120 missing=3 discontinuities=0",
+        103.0,
+        "optitrack_driver",
+    )
+    rows = state.snapshot(now_epoch=103.0).rows
+    assert (
+        rows["eyelink"].source_lost == 6 and rows["eyelink"].source_incomplete
+    )
+    assert (
+        rows["optitrack"].source_lost == 3
+        and rows["optitrack"].source_incomplete
+    )
+    for row in ("teensy", "robot_1", "robot_2"):
+        assert rows[row].source_lost is None
 
 
 def test_transport_loss_baseline(tmp_path):

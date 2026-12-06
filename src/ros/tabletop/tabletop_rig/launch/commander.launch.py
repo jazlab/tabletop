@@ -73,6 +73,7 @@ def commander_scoped_environment(context: LaunchContext) -> dict[str, str]:
         "TABLETOP_REQUIRE_FLIR_PREFLIGHT",
         "TABLETOP_REQUIRE_EYELINK_RECORDER",
         "TABLETOP_TASK_LAUNCH_EPOCH",
+        "TABLETOP_WATCHDOG_RECOVERY_TEST",
         "OVERRIDE_LAUNCH_PROCESS_OUTPUT",
     )
     return {

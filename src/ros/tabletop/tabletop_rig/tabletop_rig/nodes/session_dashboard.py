@@ -39,6 +39,7 @@ from tabletop_rig.nodes.ttl_dashboard import (
     FLIR_LINE,
     OptitrackTTLDetector,
 )
+from tabletop_rig.source_loss import SourceLossTally, parse_source_loss
 from tabletop_rig.task_events import (
     TASK_CANCELLED,
     TASK_COMPLETED,
@@ -83,6 +84,7 @@ ROWS = (
     "optitrack",
     *CAMERAS,
 )
+SOURCE_LOSS_ROWS = (*CAMERAS, "optitrack", "eyelink")
 LABELS = {
     "teensy": "Teensy",
     "eyelink": "EyeLink",
@@ -217,6 +219,8 @@ class RowSnapshot:
     ttl_status: str = "WAITING"
     ttl_detail: str = ""
     transport_lost: int = 0
+    source_lost: int | None = None
+    source_incomplete: bool = True
     rate_hz: float | None = None
 
 
@@ -289,6 +293,10 @@ class SessionHealthState:
         self._startup_loss: dict[tuple[str, str], int] = {}
         self._poststart_keys: set[tuple[str, str]] = set()
         self.transport_session_lost: dict[str, int] = {}
+        self.source_loss = {
+            row: SourceLossTally(12.0 if row in CAMERAS else 3.0)
+            for row in SOURCE_LOSS_ROWS
+        }
         self.disk = DiskSnapshot(path=str(BAG_ROOT))
         self._seen_events: set[tuple] = set()
         self._seen_event_order: deque[tuple] = deque(maxlen=10000)
@@ -317,6 +325,8 @@ class SessionHealthState:
         self.transport_session_lost = {}
         self._startup_loss = self.transport_totals.copy()
         self._poststart_keys.clear()
+        for tally in self.source_loss.values():
+            tally.begin(stamp)
         self._completed = None
         try:
             self.persistence_path.unlink(missing_ok=True)
@@ -385,6 +395,8 @@ class SessionHealthState:
                     now, status=self.terminal_status, now_epoch=stamp
                 )
                 self.transport_totals.clear()
+                for tally in self.source_loss.values():
+                    tally.end()
                 self._completed = completed
         if completed is not None:
             self._save_completed(completed)
@@ -506,6 +518,13 @@ class SessionHealthState:
                 total += lost
         return total
 
+    def record_source_log(self, text: str, stamp: float, publisher: str) -> None:
+        parsed = parse_source_loss(text, publisher, stamp, CAMERAS)
+        if parsed is not None:
+            row, report = parsed
+            with self.lock:
+                self.source_loss[row].record(report)
+
     def _ttl_for_row(self, row: str, now_epoch: float) -> tuple[str, str]:
         if row in TTL_NA_DETAIL:
             return "N/A", TTL_NA_DETAIL[row]
@@ -604,12 +623,19 @@ class SessionHealthState:
             main = components.get(MAIN_COMPONENT[row])
             rate = None if main is None else main.rate(now)
             ttl_status, ttl_detail = self._ttl_for_row(row, now_epoch)
+            source_lost, source_incomplete = (
+                self.source_loss[row].value(now_epoch)
+                if row in self.source_loss and self.source_loss[row].start is not None
+                else (None, True)
+            )
             snapshots[row] = RowSnapshot(
                 streaming=streaming,
                 stream_detail=stream_detail,
                 ttl_status=ttl_status,
                 ttl_detail=ttl_detail,
                 transport_lost=self._transport_lost_for_row(row),
+                source_lost=source_lost,
+                source_incomplete=source_incomplete,
                 rate_hz=rate,
             )
         return snapshots
@@ -842,9 +868,9 @@ class SessionHealthNode(Node):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def _transport_log_callback(self, msg) -> None:
-        self.state.record_transport_log(
-            msg.msg, _stamp_seconds(msg.stamp), msg.name
-        )
+        stamp = _stamp_seconds(msg.stamp)
+        self.state.record_transport_log(msg.msg, stamp, msg.name)
+        self.state.record_source_log(msg.msg, stamp, msg.name)
 
     def _camera_sample_callback(self, camera, msg) -> None:
         if msg.data > 0:
@@ -1219,14 +1245,16 @@ def render_dashboard(
         state = snapshot.rows.get(row, RowSnapshot())
         stream_color = _status_color(state.streaming)
         ttl_color = _status_color(state.ttl_status)
-        loss_color = GREEN if state.transport_lost == 0 else RED
+        lost = state.transport_lost + (state.source_lost or 0)
+        incomplete = row in SOURCE_LOSS_ROWS and state.source_incomplete
+        loss_color = RED if lost else AMBER if incomplete else GREEN
         _text(canvas, LABELS[row], (58, y1 + 31), 0.50, TEXT, 1)
         cv2.circle(canvas, (350, y1 + 24), 7, stream_color, -1, cv2.LINE_AA)
         _text(canvas, state.streaming, (368, y1 + 30), 0.46, stream_color, 1)
         _text(canvas, state.ttl_status, (600, y1 + 30), 0.46, ttl_color, 1)
         _text(
             canvas,
-            f"exact {state.transport_lost}",
+            f"{lost}{'*' if incomplete else ''}",
             (900, y1 + 30),
             0.44,
             loss_color,
@@ -1243,7 +1271,7 @@ def render_dashboard(
 
     _text(
         canvas,
-        "Loss = exact rosbag DDS transport reports after task startup.",
+        "Loss = DDS reports + source gaps/drops. * Source tally missing or partial. Not a count of unique missing samples.",
         (44, 982),
         0.43,
         MUTED,

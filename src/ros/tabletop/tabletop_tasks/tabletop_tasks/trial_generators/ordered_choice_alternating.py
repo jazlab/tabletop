@@ -75,7 +75,7 @@ class OrderedChoiceAlternating(BaseTrialGenerator):
             arms: List of arm assignments to cycle through.
             occlude: List of occlusion states to cycle through.
             num_trials: Total number of trials to generate.
-            skip_failed: If True, retries failed trials; if False, skips
+            skip_failed: If False, retries failed conditions; if True, skips
                 them (default True).
 
         Raises:
@@ -138,7 +138,7 @@ class OrderedChoiceAlternating(BaseTrialGenerator):
                     for arm in self._arms:
                         for object_id in self._grouped_object_ids[group_name]:
                             yield TrialSpec(
-                                trial_number=self._trial_counter,
+                                trial_number=self._allocate_trial_number(),
                                 object_id=object_id,
                                 group_name=group_name,
                                 object_pose=pose,
@@ -205,5 +205,7 @@ class OrderedChoiceAlternating(BaseTrialGenerator):
             )
             if feedback is not None or self._skip_failed:
                 self._last_trial_spec[trial_spec.group_name] = None
+            else:
+                self._last_trial_spec[trial_spec.group_name] = self._retry_spec(trial_spec)
 
             self._last_feedback_group = trial_spec.group_name

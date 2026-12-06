@@ -25,8 +25,11 @@ Example:
 """
 
 import asyncio
+import uuid
 from abc import ABCMeta, abstractmethod
 from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 from rclpy.impl.rcutils_logger import RcutilsLogger
@@ -48,6 +51,16 @@ from tabletop_tasks.trial_generators.base import (
     TrialFeedback,
     TrialSpec,
 )
+
+
+@dataclass
+class _TrialAttempt:
+    spec: TrialSpec
+    attempt_id: str
+    feedback: TrialFeedback | None = None
+
+
+_active_attempt = ContextVar("_active_attempt", default=None)
 
 
 def _planning_error_only(error: BaseException | None) -> bool:
@@ -168,6 +181,8 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
         _trial_condition: Condition variable for trial synchronization.
     """
 
+    _startup_pickup_stagger_s = 0.0
+
     def __init__(
         self,
         name: str,
@@ -249,6 +264,32 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
             group_name=trial_spec.group_name,
             object_id=trial_spec.object_id,
         )
+        attempt = _active_attempt.get()
+        if attempt is not None:
+            self._publish_attempt(attempt, "trial_phase", event_type=event_type)
+
+    def _publish_attempt(self, attempt, kind, **fields):
+        publisher = getattr(self.commander, "publish_task_detail", None)
+        if publisher is not None:
+            spec = attempt.spec
+            publisher(
+                kind, attempt_id=attempt.attempt_id,
+                trial_number=spec.trial_number, group_name=spec.group_name,
+                object_id=spec.object_id,
+                retry_of_trial_number=getattr(spec, "retry_of_trial_number", None),
+                **fields,
+            )
+
+    def _commit_behavior(self, feedback: TrialFeedback, **response) -> None:
+        """Once the response is accepted it cannot be retried as a new exposure."""
+        attempt = _active_attempt.get()
+        if attempt is not None:
+            attempt.feedback = feedback
+            if response:
+                self._publish_attempt(
+                    attempt, "behavior_response", reaction_time_s=feedback.reaction_time,
+                    timeout=feedback.timeout, **response,
+                )
 
     async def _command_reveal(
         self, trial_spec: TrialSpec, *, reward=False
@@ -311,22 +352,13 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
 
                 await manipulator.plan_and_move(goal=trial_spec.object_pose)
 
-                self.commander.publish_task_event(
-                    TaskEvent.TRIAL_PRESENTED,
-                    trial_number=trial_spec.trial_number,
-                    group_name=trial_spec.group_name,
-                    object_id=trial_spec.object_id,
-                )
+                self._publish_phase(TaskEvent.TRIAL_PRESENTED, trial_spec)
                 reached_presentation = True
                 feedback = await self.run_trial(trial_spec, manipulator)
+                self._commit_behavior(feedback)
 
                 await self._occlude_and_lock()
-                self.commander.publish_task_event(
-                    TaskEvent.TRIAL_DEPRESENTING,
-                    trial_number=trial_spec.trial_number,
-                    group_name=trial_spec.group_name,
-                    object_id=trial_spec.object_id,
-                )
+                self._publish_phase(TaskEvent.TRIAL_DEPRESENTING, trial_spec)
                 await manipulator.unpresent_object(trial_spec.object_id)
 
                 unpresented = True
@@ -378,12 +410,33 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
         """
         reached_presentation = False
         for attempt in range(2):
+            attempt_state = _TrialAttempt(trial_spec, uuid.uuid4().hex)
+            token = _active_attempt.set(attempt_state)
+            end = "failed"
+            error_text = None
             try:
-                return await self._run_one_trial_attempt(trial_spec)
+                self._publish_attempt(attempt_state, "attempt_started", local_attempt=attempt + 1)
+                feedback = await self._run_one_trial_attempt(trial_spec)
+                end = "finished" if feedback is not None else "failed"
+                return feedback
             except ManipulationContextExitedError as error:
+                error_text = str(error)
                 reached_presentation = (
                     reached_presentation or error.reached_presentation
                 )
+                if attempt_state.feedback is not None:
+                    # The manipulation context already recovered to a safe
+                    # state. Preserve the completed behavioral outcome instead
+                    # of repeating stimulus presentation, response or reward.
+                    end = "post_behavior_failure"
+                    if self.commander.rig_safety_faulted:
+                        raise
+                    self.log(
+                        f"Trial {trial_spec.trial_number} stopped after behavioral "
+                        "commit; preserving response without replay",
+                        severity="WARN",
+                    )
+                    return attempt_state.feedback
                 if not _planning_error_only(error.recovered_error):
                     self.log(
                         f"Trial {trial_spec.trial_number} recovery was not "
@@ -418,10 +471,22 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
                 self._publish_phase(
                     task_events.TRIAL_ATTEMPT_RETRYING, trial_spec
                 )
-                # Let any currently presented opposite-arm trial finish before
-                # the restart. This changes only the failure path.
-                async with self._trial_lock:
-                    pass
+            except asyncio.CancelledError:
+                end = "cancelled"
+                raise
+            except BaseException as error:
+                error_text = str(error)
+                raise
+            finally:
+                _active_attempt.reset(token)
+                self._publish_attempt(
+                    attempt_state, "attempt_ended", status=end, error=error_text,
+                    behavior_committed=attempt_state.feedback is not None,
+                )
+            # Let any currently presented opposite-arm trial finish before
+            # the restart. The failed attempt has already been finalized.
+            async with self._trial_lock:
+                pass
 
         raise AssertionError("bounded trial retry loop exited unexpectedly")
 
@@ -444,10 +509,31 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
         active_specs: dict[str, TrialSpec | None] = {
             x: None for x in self.commander.robot_names
         }
+        loop = asyncio.get_running_loop()
+        first_group = None
+        second_group_not_before = None
 
         async with asyncio.TaskGroup() as tg:
             for next_spec in self._trial_generator:
                 if active_trials[next_spec.group_name] is None:
+                    if self._startup_pickup_stagger_s > 0.0:
+                        if first_group is None:
+                            first_group = next_spec.group_name
+                            second_group_not_before = (
+                                loop.time() + self._startup_pickup_stagger_s
+                            )
+                        elif (
+                            second_group_not_before is not None
+                            and next_spec.group_name != first_group
+                        ):
+                            delay = second_group_not_before - loop.time()
+                            second_group_not_before = None
+                            if delay > 0.0:
+                                self.log(
+                                    f"Staggering first {next_spec.group_name} pickup "
+                                    f"by {delay:.2f}s after dispatching {first_group}"
+                                )
+                                await asyncio.sleep(delay)
                     active_specs[next_spec.group_name] = next_spec
                     active_trials[next_spec.group_name] = tg.create_task(
                         self._run_one_trial(next_spec)

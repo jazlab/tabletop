@@ -34,7 +34,7 @@ REQUIRED_OPTITRACK_TOPICS = (
     "/rigid_bodies",
     "/optitrack/frame_identity",
 )
-REQUIRED_TASK_TOPICS = ("/tabletop/task_event",)
+REQUIRED_TASK_TOPICS = ("/tabletop/task_event", "/teensy/sensor")
 EYELINK_REPORT_WAIT_SEC = 30.0
 
 
@@ -255,6 +255,21 @@ def build_session_report(
             topic,
             f"messages={count}",
         )
+    if (session_path / "task_config.json").is_file():
+        try:
+            closeout = json.loads((session_path / "task_closeout.json").read_text())
+            verified = (
+                closeout.get("session_id") == session_path.name
+                and closeout.get("status") == "finished"
+                and closeout.get("task_events_dds_acknowledged")
+                and closeout.get("sync_disable_acknowledged")
+            )
+        except (OSError, ValueError):
+            closeout, verified = {"status": "unverified"}, False
+        _add_check(
+            checks, "PASS" if verified else "WARN", "task_closeout",
+            json.dumps(closeout, sort_keys=True),
+        )
     for topic in REQUIRED_ROBOT_TOPICS:
         count = counts.get(topic, 0)
         _add_check(
@@ -269,7 +284,7 @@ def build_session_report(
             checks,
             "PASS" if count else "WARN",
             topic,
-            f"messages={count}",
+            f"messages={count}; presence only, see the offline stream integrity audit for counter gaps",
         )
 
     overall = "PASS"

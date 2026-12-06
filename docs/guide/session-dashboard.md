@@ -57,13 +57,20 @@ bag receipt, and the dashboard does not subscribe to images. EyeLink sample moni
 start and task end, so this always-running dashboard does not itself start an
 EyeLink recording.
 
-Loss is the increase since task start in the current recorder's **reported**
-DDS transport-loss counter for that row. The session ID in the recorder logger
-name distinguishes a new recorder from a prior session. A missing diagnostic
-message is not evidence that no data was lost. The dashboard does not estimate lost samples from its
-own subscription timestamps: this passive GUI intentionally uses lightweight
-best-effort subscriptions and may not process every high-rate message. Use the
-post-session integrity report for source-level frame and sample checks.
+The loss column adds reported recorder DDS messages lost after task startup
+to three source tallies: FLIR driver queue drops and failed publishes,
+OptiTrack missing native frame numbers after a short reorder window, and
+estimated missing EyeLink tracker samples. Robot and Teensy rows remain DDS
+only. These are **combined diagnostic items**, not unique missing samples or a
+disk-integrity check. DDS and source numbers are retained separately in the
+saved dashboard summary. Source updates reuse the lightweight ROS log
+subscription and cumulative counts recover after a missed update. FLIR uses
+the synchronized driver's ROS logger with the camera name in each report;
+the dashboard does not read the container logs. FLIR updates every five
+seconds; EyeLink and OptiTrack about once per second while
+streaming. Source totals are approximate near task boundaries. An asterisk means
+the source tally is missing, stale, or partial (e.g., a driver counter reset).
+A zero is not proof of complete data; use the post-session integrity checks.
 
 ## TTL rows
 

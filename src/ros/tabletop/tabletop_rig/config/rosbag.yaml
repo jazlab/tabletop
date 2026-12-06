@@ -7,6 +7,7 @@ topics:
 
   # Low-rate task lifecycle events for live and offline session metrics.
   - /tabletop/task_event
+  - /tabletop/task_detail
 
   # Flic button pressed times
   - /flic/button_pressed_time
@@ -70,3 +71,4 @@ services:
   - /teensy/set_smartglass
   - /teensy/set_reward
   - /teensy/set_solenoid
+  - /teensy/set_sync_pulses

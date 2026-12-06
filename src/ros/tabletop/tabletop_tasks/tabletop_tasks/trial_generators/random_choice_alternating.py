@@ -72,7 +72,7 @@ class RandomChoiceAlternating(BaseTrialGenerator):
             arms: List of arm assignments to randomly select from.
             occlude_prob: Probability of smartglass occlusion (0.0-1.0).
             num_trials: Total number of trials to generate.
-            skip_failed: If True, retries failed trials; if False, skips
+            skip_failed: If False, retries failed conditions; if True, skips
                 them (default True).
 
         Raises:
@@ -149,7 +149,7 @@ class RandomChoiceAlternating(BaseTrialGenerator):
             [True, False], p=[self._occlude_prob, 1 - self._occlude_prob]
         )
         trial_spec = TrialSpec(
-            trial_number=self._trial_counter,
+            trial_number=self._allocate_trial_number(),
             object_id=object_id,
             group_name=group_name,
             object_pose=object_pose,
@@ -181,5 +181,7 @@ class RandomChoiceAlternating(BaseTrialGenerator):
             )
             if feedback is not None or self._skip_failed:
                 self._last_trial_spec[trial_spec.group_name] = None
+            else:
+                self._last_trial_spec[trial_spec.group_name] = self._retry_spec(trial_spec)
 
             self._last_feedback_group = trial_spec.group_name

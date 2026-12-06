@@ -26,27 +26,28 @@ GATE_KEYS = (
     "TABLETOP_REQUIRE_EYELINK_RECORDER",
     "TABLETOP_TASK_LAUNCH_EPOCH",
     "OVERRIDE_LAUNCH_PROCESS_OUTPUT",
+    "TABLETOP_WATCHDOG_RECOVERY_TEST",
 )
 
 
 def test_snapshot_is_independent_of_later_scope_restoration():
     helper = runpy.run_path(str(LAUNCH_FILE))["commander_scoped_environment"]
     context = LaunchContext()
-    context.environment.update(
-        dict(zip(GATE_KEYS, ("true", "true", "123.5", "screen")))
-    )
+    expected = dict(zip(GATE_KEYS, ("true", "true", "123.5", "screen", "true")))
+    context.environment.update(expected)
     captured = helper(context)
     for key in GATE_KEYS:
         context.environment.pop(key)
-    assert captured == dict(
-        zip(GATE_KEYS, ("true", "true", "123.5", "screen"))
-    )
+    assert captured == expected
     assert helper(context) == {}  # Standalone Commander remains opt-in.
 
 
-@pytest.mark.parametrize("recording", ["true", "false"])
+@pytest.mark.parametrize(
+    ("recording", "watchdog"),
+    [("true", "true"), ("true", "false"), ("false", None)],
+)
 def test_actual_commander_event_launch_keeps_task_flags(
-    tmp_path, monkeypatch, recording
+    tmp_path, monkeypatch, recording, watchdog
 ):
     namespace = runpy.run_path(str(LAUNCH_FILE))
     setup = namespace["launch_setup"]
@@ -92,6 +93,8 @@ def test_actual_commander_event_launch_keeps_task_flags(
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path / "launch-logs"))
     expected = dict(zip(GATE_KEYS, (recording, recording, "123.5", "screen")))
+    if watchdog is not None:
+        expected["TABLETOP_WATCHDOG_RECOVERY_TEST"] = watchdog
 
     def scoped_setup(context):
         # Resolve the production defaults while still in the launch scope.
@@ -114,7 +117,9 @@ def test_actual_commander_event_launch_keeps_task_flags(
     service.include_launch_description(LaunchDescription([group]))
     assert service.run() == 0
     assert observed_path.exists()
-    assert json.loads(observed_path.read_text()) == expected
+    assert json.loads(observed_path.read_text()) == (
+        dict.fromkeys(GATE_KEYS) | expected
+    )
     commander = next(
         node for node in captured_nodes if node["executable"] == "commander"
     )

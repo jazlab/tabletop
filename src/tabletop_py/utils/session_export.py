@@ -19,6 +19,7 @@ import yaml
 from dotenv import dotenv_values
 
 from tabletop_py.utils.exposure_groups import export_groups
+from tabletop_py.utils.session_stream_audit import audit_export_streams
 
 LIVE_SERVICES = {
     "tabletop-ur",
@@ -373,6 +374,9 @@ def run_export(plan: ExportPlan) -> int:
     (plan.output / "export_provenance.json").write_text(
         json.dumps(provenance(plan), indent=2)
     )
+    (plan.output / "EXPORT_IN_PROGRESS").write_text(
+        "This export is not ready to use. Check export_complete.json and the logs.\n"
+    )
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     log_path = plan.output / f"export_{stamp}.log"
     (plan.output / f"export_services_{stamp}.json").write_text(
@@ -434,6 +438,30 @@ def run_export(plan: ExportPlan) -> int:
                 f"FLIR exposure grouping: {groups['status']}. See exposure_group_report.json.",
                 flush=True,
             )
+        audit = audit_export_streams(plan.output, plan.selected)
+        (plan.output / "stream_integrity.json").write_text(
+            json.dumps(audit, indent=2)
+        )
+        for filename in ("task_config.json", "task_closeout.json"):
+            source = plan.bag.parent / filename
+            if source.is_file():
+                shutil.copyfile(source, plan.output / filename)
+        completion = plan.output / ".export_complete.json.tmp"
+        completion.write_text(
+            json.dumps(
+                {
+                    "status": "complete",
+                    "source_metadata_sha256": plan.metadata_sha256,
+                    "exported_messages": manifest["total_succeeded"],
+                    "exposure_group_status": groups["status"]
+                    if groups
+                    else None,
+                },
+                indent=2,
+            )
+        )
+        completion.replace(plan.output / "export_complete.json")
+        (plan.output / "EXPORT_IN_PROGRESS").unlink()
         print(
             "Export counts verified. Original recordings remain; completed CSV scratch files are removed.",
             flush=True,
@@ -446,6 +474,18 @@ def run_export(plan: ExportPlan) -> int:
         )
         return 130
     finally:
+        pending = plan.output / "EXPORT_IN_PROGRESS"
+        if pending.is_file():
+            try:
+                if (plan.output / "export_complete.json").is_file():
+                    pending.unlink()
+                else:
+                    pending.rename(plan.output / "EXPORT_INCOMPLETE")
+            except OSError as error:
+                print(
+                    f"Unable to update export status marker: {error}",
+                    file=sys.stderr,
+                )
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
             if proc is not None and proc.poll() is None:

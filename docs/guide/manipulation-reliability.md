@@ -159,6 +159,40 @@ requests both real UR programs to stop. Resumed traffic does not authorize a
 retry. Inspect the stream and the robots before explicitly restarting
 Commander. A stop request is not proof of a physical stop.
 
+### Opt-in supervised watchdog recovery test
+
+`watchdog_recovery_test:=true` is for a recorded real-rig foraging test with
+independently verified and approved hardware safeguards on both arms. It
+also requires independent containment of fetch and return motion if the PC,
+Teensy, or their communication fails. It does not change the default. After
+startup, a 300 ms Teensy receipt gap holds new motion and stops active
+presentation trajectories (including approach and departure). An already
+started fetch or return outside the presentation gate can finish; no new
+fetch, return, or presentation starts during the hold. An unknown active
+operation, unknown presentation goal, actual UR safety stop, or failed
+recovery still takes the normal fatal path and stops both arms.
+
+The recorder stays active during the recovery hold. The reference pulses
+normally continue, but a Teensy reconnect resets that output. If pulses are
+missing, the test asks the Teensy to enable them again and verifies a new
+reported onset before releasing the hold. The missing interval cannot be
+recovered. `/tabletop/task_detail` records holds, restores and resumes,
+with the active attempt IDs and any observed beam re-breaks during the hold.
+Any
+allowed fetch or return must finish, the stopped arm's program must confirm
+stopped and its old goal must be terminal, and fresh joint telemetry must
+show standstill in both arms. Only then does the continuous one-second clear
+interval start. Only stopped presentation arms can replay the already-loaded
+External Control program. Recovery never unlocks or resets UR safety, and an
+unaffected arm's program is not stopped or replayed. The interrupted step replans
+with the cache disabled and verifies the new trajectory starts at the
+measured joint positions. The 300 ms receipt deadline stays active for the
+opt-in session. Each later hold must independently verify standstill and a
+new one-second clear interval; the separate 100 ms freshness check for
+recovery evidence is unchanged.
+Use the physical stop controls if needed. Ctrl-C and the dashboard Stop
+cancel recovery and never authorize a new trajectory.
+
 Firmware qualifies a continuously broken level at a sensor tick using one
 interrupt-protected snapshot of the onset, state, and current microsecond
 counter. An unqualified pulse cannot change the published last-break time.

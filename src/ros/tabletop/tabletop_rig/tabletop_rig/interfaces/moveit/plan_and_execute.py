@@ -98,6 +98,11 @@ from tabletop_rig.utils.ros import (
     all_close_robot_states,
     robot_trajectory_copy,
 )
+from tabletop_rig.watchdog_trial import (
+    JOINTS,
+    validate_stopped_positions,
+    watchdog_replan_start,
+)
 
 
 def _is_constraints_goal(goal: Any) -> bool:
@@ -260,7 +265,7 @@ class PlanAndExecuteInterface(BaseInterface):
             FollowJointTrajectory,
             action_name,
             callback_group=MutuallyExclusiveCallbackGroup(),
-            dispatch_guard=node.guard_robot_dispatch,
+            dispatch_guard=lambda: node.guard_robot_dispatch(trajectory_group=self.group_name),
         )
 
         self.log(f"Waiting for {action_name} to become available")
@@ -1185,6 +1190,16 @@ class PlanAndExecuteInterface(BaseInterface):
         )
         try:
             self._check_right_base_velocity(traj_msg)
+            if (measured := watchdog_replan_start.get()) is not None:
+                side = self.group_name.removesuffix("_manipulator")
+                expected = {
+                    f"{side}_{joint}": measured[f"{side}_{joint}"]
+                    for joint in JOINTS
+                }
+                validate_stopped_positions(
+                    expected,
+                    dict(zip(traj_msg.joint_names, traj_msg.points[0].positions)),
+                )
         except ValueError as exc:
             raise ExecutionPreventedError(
                 str(exc), group_name=trajectory.joint_model_group_name
@@ -1412,6 +1427,11 @@ class PlanAndExecuteInterface(BaseInterface):
     def _set_future(fut: asyncio.Future):
         if not fut.done():
             fut.set_result(None)
+
+    def watchdog_goal_snapshot(self):
+        """Distinguish no goal from a submission whose handle is not known."""
+        with self._execution_status_lock, self._goal_handle_lock:
+            return self._executing, self._execution_goal_handle
 
     def stop_execution(self):
         """Signal execution to stop; safe to call from any thread.

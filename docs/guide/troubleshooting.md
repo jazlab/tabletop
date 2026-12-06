@@ -35,6 +35,11 @@ The recorder retains its bounded shutdown behavior and logs that failure.
 Do not assume an EDF is complete merely because a CSV was queued; verify
 `eyelink_integrity.json`. The transfer is staged separately, and incomplete
 transfers are never published as `last.edf` or used for CSV conversion.
+For current recordings, `eyelink_capture.json` in the session identifies
+the unique EDF filename on the EyeLink Host. This Host filename is not
+`last.edf`; that name is kept for the transferred **local** copy. If transfer
+fails, preserve and retrieve the Host file listed in that manifest. A retry
+of transfer is not a new recording of the same session.
 After a capture-finalization failure, the node refuses a new recording rather
 than risk overwriting the tracker-native EDF. Preserve/recover that recording
 before restarting EyeLink and beginning another session. A CSV-only failure does

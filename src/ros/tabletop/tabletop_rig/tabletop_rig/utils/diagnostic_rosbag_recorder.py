@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 import rclpy
 import yaml
@@ -38,6 +39,7 @@ from tabletop_rig.utils.flir_preflight import (
     write_flir_preflight_report,
 )
 from tabletop_rig.utils.session_integrity import generate_session_report
+from tabletop_rig.utils.task_session import wait_for_task_closeout
 from tabletop_rig.utils.recording_storage import recorder_qos_profiles, validate_recording_environment
 
 _EYELINK_TOPIC = "/eyelink/sample_array"
@@ -503,6 +505,17 @@ def main() -> int:
         pass
     finally:
         if record_started:
+            if args.all_topics or "/tabletop/task_event" in args.topics:
+                try:
+                    result = wait_for_task_closeout(Path(args.output).resolve().parent)
+                    if result is not None and (
+                        result.get("status") != "finished"
+                        or not result.get("sync_disable_acknowledged")
+                        or not result.get("task_events_dds_acknowledged")
+                    ):
+                        print(f"WARNING: task closeout not fully verified: {result}", flush=True)
+                except Exception as exc:
+                    print(f"WARNING: could not read task closeout: {exc}", flush=True)
             if eyelink_start_requested:
                 print("Finalizing EyeLink before closing rosbag...", flush=True)
                 try:

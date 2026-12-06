@@ -1,0 +1,563 @@
+"""Exercise the actual Commander trial coordinator with fake goals and URs."""
+
+import asyncio
+import threading
+from functools import wraps
+from types import SimpleNamespace as NS
+
+import pytest
+from action_msgs.msg import GoalStatus
+
+from tabletop_rig.exceptions import (
+    ExecutionPreventedError,
+    ExecutionStoppedError,
+    RigSafetyError,
+)
+from tabletop_rig.interfaces.moveit.object_manipulation import contained_storage_motion
+from tabletop_rig.nodes import commander as module
+from tabletop_rig.safety_stream import SafetyStreamDeadline
+from tabletop_rig.watchdog_trial import (
+    StandstillEvidence,
+    WatchdogTrial,
+    watchdog_replan_start,
+)
+
+
+def run(coro):
+    @wraps(coro)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(coro(*args, **kwargs))
+
+    return wrapper
+
+
+def test_trial_deadline_persists_between_holds_without_relaxing_handoff():
+    clock = NS(now=0.0)
+    deadline = SafetyStreamDeadline(0.1, clock=lambda: clock.now)
+    deadline.received()
+    deadline.arm()
+    deadline.use_trial_deadline(0.3)
+    clock.now = 0.299
+    assert deadline.dispatch_status() == (None, True)
+    clock.now = 0.3
+    assert deadline.failure() is not None
+    clock.now = 1.4
+    deadline.received()
+    assert not deadline.dispatch_status()[1]
+    clock.now = 1.55
+    with pytest.raises(RuntimeError, match="Sensor stale"):
+        deadline.finish_trial_hold()
+    deadline.received()
+    deadline.finish_trial_hold()
+    assert deadline.dispatch_status() == (None, True)
+    for _ in range(2):
+        clock.now += 0.151
+        assert not deadline.fresh()
+        assert deadline.dispatch_status() == (None, True)
+        clock.now += 0.150
+        assert "limit 0.300s" in deadline.failure()
+        deadline.received()
+        deadline.finish_trial_hold()
+        assert deadline.dispatch_status() == (None, True)
+
+
+def test_independent_monitor_watches_again_after_trial_rearm():
+    deadline = SafetyStreamDeadline(0.15)
+    deadline.received()
+    deadline.arm()
+    deadline.use_trial_deadline(0.3)
+    first, second = threading.Event(), threading.Event()
+    failures = []
+
+    def handle(failure):
+        failures.append(failure)
+        (first if len(failures) == 1 else second).set()
+        return None if len(failures) == 1 else object()
+
+    node = NS(_sensor_deadline=deadline, _handle_sensor_gap=handle)
+    monitor = threading.Thread(target=module.Commander._watch_sensor_stream, args=(node,))
+    monitor.start()
+    try:
+        assert first.wait(2)
+        assert not second.wait(0.05)  # No busy loop on the same latch.
+        deadline.received()
+        deadline.finish_trial_hold()
+        assert not second.wait(0.16)  # The stricter normal limit did not return.
+        assert second.wait(2)  # No packet callback was needed to detect it.
+        assert len(failures) == 2
+        assert failures[0] is not failures[1]
+        assert all("limit 0.300s" in failure for failure in failures)
+    finally:
+        deadline.disarm()
+        monitor.join(2)
+    assert not monitor.is_alive()
+
+
+def test_normal_watchdog_cannot_be_rearmed_as_a_trial():
+    clock = NS(now=0.0)
+    deadline = SafetyStreamDeadline(0.1, clock=lambda: clock.now)
+    deadline.received()
+    deadline.arm()
+    clock.now = 0.101
+    deadline.received()
+    with pytest.raises(RuntimeError, match="No armed watchdog trial"):
+        deadline.finish_trial_hold()
+    assert "limit 0.100s" in deadline.failure()
+    assert not deadline.dispatch_status()[1]
+
+
+def samples(evidence, t, *, clear=True, right=True, source=None):
+    for arm in ("left", "right") if right else ("left",):
+        evidence.joint(arm, t, t, t, (0.0,) * 6, (0.0,) * 6)
+    evidence.reading(t if source is None else source, t, t, clear)
+
+
+@pytest.mark.parametrize(
+    "event", ["break", "gap", "frozen", "prestop", "moving"]
+)
+def test_clear_evidence_rejects_disturbed_readings(event):
+    evidence = StandstillEvidence()
+    for i in range(13):
+        samples(evidence, i / 100)
+    assert evidence.begin_clear(0.12, 0.12)
+    for i in range(13, 123):
+        t = i / 100
+        if event == "gap" and 46 < i < 64:
+            continue
+        if event == "moving" and i == 60:
+            evidence.joint("right", t, t, t, (0.0,) * 6, (0.5,) * 6)
+            continue
+        samples(
+            evidence,
+            t,
+            clear=not (event == "break" and i == 60),
+            source=0.20
+            if event == "frozen" and i == 60
+            else 0.11
+            if event == "prestop" and i == 60
+            else None,
+        )
+    assert not evidence.ready(1.22, 1.22)
+    for i in range(123, 195):
+        samples(evidence, i / 100)
+    assert evidence.ready(1.94, 1.94)
+    assert not evidence.ready(2.05, 2.05)
+
+
+class FakeArm:
+    def __init__(self, name, events, active):
+        self.name, self.events = name, events
+        self.group_name = f"{name}_manipulator"
+        self.presentation_safety_required = active
+        self.active = active
+        self.goal = NS(status=GoalStatus.STATUS_EXECUTING) if active else None
+        self.confirm = False
+        self.on_play = lambda: None
+        self._ur = self._manipulator = self
+
+    def watchdog_goal_snapshot(self):
+        return self.active, self.goal
+
+    def stop_execution(self):
+        self.events.append(("cancel", self.name))
+
+    def stop_program(self, *, force):
+        assert force
+        self.events.append(("stop", self.name))
+
+    async def watchdog_confirm_stopped(self):
+        return self.confirm
+
+    async def watchdog_play(self, guard):
+        with guard():
+            self.events.append(("play", self.name))
+        self.on_play()
+
+    async def is_ready(self):
+        return True
+
+
+def commander_fixture(monkeypatch):
+    node = object.__new__(module.Commander)
+    node._robot_dispatch_lock = threading.Lock()
+    node._rig_safety_fault_lock = threading.Lock()
+    node._execution_shutdown_requested = threading.Event()
+    node._rig_safety_fault = None
+    node._rig_safety_monitor_armed = True
+    node._rig_safety_loop = asyncio.get_running_loop()
+    node._rig_safety_event = asyncio.Event()
+    node._watchdog_trial = WatchdogTrial()
+    node._active_trial_details = {}
+    node.publish_task_detail = lambda *args, **kwargs: None
+    async def existing_reference_sync():
+        pass
+    node._ensure_watchdog_sync = existing_reference_sync
+    node._teensy = NS(safe_to_execute=True)
+    events = []
+    clock = NS(t=0.0)
+    monkeypatch.setattr(module, "time", NS(monotonic=lambda: clock.t))
+    node.get_clock = lambda: NS(
+        now=lambda: NS(nanoseconds=round(clock.t * 1e9))
+    )
+    node.log = lambda *args, **kwargs: None
+    node.param = lambda k: False
+    node._sensor_deadline = NS(
+        failure=lambda: "timed out",
+        finish_trial_hold=lambda: events.append(("rearm", "")),
+    )
+    node._validate_watchdog_plan_state = lambda measured: None
+    left, right = (
+        FakeArm("left", events, True),
+        FakeArm("right", events, False),
+    )
+    node._manipulation_contexts = {"left": left, "right": right}
+    node._watchdog_trial.steps = {left: True}
+    return node, clock, events, left, right
+
+
+@run
+async def test_watchdog_missing_reference_pulse_must_be_observed(monkeypatch):
+    node, clock, _, _, _ = commander_fixture(monkeypatch)
+    clock.t = 10.0
+    node._watchdog_trial.held = True
+    node._last_sync_on_ns = 0
+    details = []
+    node.publish_task_detail = lambda kind, **fields: details.append(kind)
+    calls = []
+    async def set_pulses(*, enable):
+        calls.append(enable)
+    node.set_sync_pulses = set_pulses
+    pending = asyncio.create_task(module.Commander._ensure_watchdog_sync(node))
+    await asyncio.sleep(0.04)
+    assert calls == [True]
+    assert not pending.done()  # Service acknowledgment is not a physical pulse.
+    node._last_sync_on_ns = 10_100_000_000
+    await asyncio.wait_for(pending, timeout=1)
+    assert details == ["watchdog_sync_gap", "watchdog_sync_restored"]
+    clock.t = 10.2
+    await module.Commander._ensure_watchdog_sync(node)
+    assert calls == [True]  # Never restart an already advancing pulse train.
+
+
+@pytest.mark.parametrize(
+    "case", ["success", "rebreak_between_plays", "operator_stop"]
+)
+@run
+async def test_actual_hold_and_replay_guard(monkeypatch, case):
+    node, clock, events, left, right = commander_fixture(monkeypatch)
+    right.active = right.presentation_safety_required = True
+    right.goal = NS(status=GoalStatus.STATUS_EXECUTING)
+    node._watchdog_trial.steps[right] = True
+    assert node._handle_sensor_gap("timed out") is None
+    assert events == [
+        ("cancel", "left"),
+        ("stop", "left"),
+        ("cancel", "right"),
+        ("stop", "right"),
+    ]
+    with pytest.raises(ExecutionPreventedError):
+        with node.guard_robot_dispatch():
+            pytest.fail("ordinary robot goal accepted while held")
+    evidence = node._watchdog_trial.evidence
+    left.goal.status = GoalStatus.STATUS_CANCELED
+    right.goal.status = GoalStatus.STATUS_CANCELED
+    left.confirm = True
+    for i in range(20):
+        clock.t = i / 100
+        samples(evidence, clock.t)
+    await asyncio.sleep(0.07)
+    assert evidence.begin is None  # Right dashboard has not confirmed.
+    right.confirm = True
+    await asyncio.sleep(0.07)
+    assert evidence.begin is not None
+    for i in range(20, 119):
+        clock.t = i / 100
+        samples(evidence, clock.t)
+    assert not evidence.ready(clock.t, clock.t)
+    if case == "rebreak_between_plays":
+        left.on_play = lambda: node._teensy.__setattr__(
+            "safe_to_execute", False
+        )
+    if case == "operator_stop":
+        node._execution_shutdown_requested.set()
+    for i in range(119, 123):
+        clock.t = i / 100
+        samples(evidence, clock.t)
+    await asyncio.wait_for(node._watchdog_trial.job, 2)
+    if case == "success":
+        assert events[-3:] == [
+            ("play", "left"),
+            ("play", "right"),
+            ("rearm", ""),
+        ]
+        assert not node._watchdog_trial.held
+    elif case == "rebreak_between_plays":
+        assert ("play", "left") in events
+        assert ("play", "right") not in events
+        assert isinstance(node._rig_safety_fault, RigSafetyError)
+    else:
+        assert not any(event[0] == "play" for event in events)
+
+
+@pytest.mark.parametrize(
+    "failure", ["unknown_goal", "unapproved_step", "unapproved_after_recovery"]
+)
+@run
+async def test_unsupported_pause_stops_both_without_replay(
+    monkeypatch, failure
+):
+    node, _, events, left, right = commander_fixture(monkeypatch)
+    if failure == "unknown_goal":
+        left.goal = None
+    else:
+        right.active = right.presentation_safety_required = True
+        right.goal = NS(status=GoalStatus.STATUS_EXECUTING)
+        node._watchdog_trial.steps[right] = False
+        if failure == "unapproved_after_recovery":
+            node._watchdog_trial.evidence = StandstillEvidence()
+            node._watchdog_trial.measured_start = {"left_shoulder_pan_joint": 0.5}
+    assert isinstance(node._handle_sensor_gap("timed out"), RigSafetyError)
+    assert events == [
+        ("cancel", "left"),
+        ("stop", "left"),
+        ("cancel", "right"),
+        ("stop", "right"),
+    ]
+    assert node._watchdog_trial.job is None
+
+
+@run
+async def test_stale_notification_cannot_take_over_new_outage(monkeypatch):
+    node, _, events, _, _ = commander_fixture(monkeypatch)
+    old = "timed out"
+    current = old.encode().decode()
+    assert old == current and old is not current
+    node._sensor_deadline.failure = lambda: current
+    assert node._handle_sensor_gap(old) is None
+    assert not node._watchdog_trial.held
+    assert not events
+    assert node._handle_sensor_gap(current) is None
+    assert node._watchdog_trial.held
+    await asyncio.sleep(0)  # Let the scheduled recovery task be created.
+    if node._watchdog_trial.job is None:
+        await asyncio.sleep(0)
+    job = node._watchdog_trial.job
+    assert job is not None
+    job.cancel()
+    await asyncio.gather(job, return_exceptions=True)
+
+
+@run
+async def test_second_hold_requires_new_standstill_and_clear_evidence(monkeypatch):
+    node, clock, events, left, right = commander_fixture(monkeypatch)
+    trial = node._watchdog_trial
+    previous = None
+    for turn in range(2):
+        start = 1200.0 * turn
+        clock.t = start
+        left.goal.status = GoalStatus.STATUS_EXECUTING
+        left.confirm = False
+        before = len(events)
+        assert node._handle_sensor_gap("timed out") is None
+        evidence = trial.evidence
+        assert evidence is not previous
+        assert trial.measured_start is None
+        assert trial.held
+        left.goal.status = GoalStatus.STATUS_CANCELED
+        for i in range(20):
+            clock.t = start + i / 100
+            samples(evidence, clock.t)
+        await asyncio.sleep(0.07)
+        assert evidence.begin is None
+        assert not any(event[0] == "play" for event in events[before:])
+        left.confirm = True
+        await asyncio.sleep(0.07)
+        assert evidence.begin is not None
+        for i in range(20, 110):
+            clock.t = start + i / 100
+            samples(evidence, clock.t)
+        assert not evidence.ready(clock.t, clock.t)
+        for i in range(110, 125):
+            clock.t = start + i / 100
+            samples(evidence, clock.t)
+        await asyncio.wait_for(trial.job, 2)
+        assert not trial.held
+        assert events[before:] == [
+            ("cancel", "left"), ("stop", "left"), ("play", "left"), ("rearm", ""),
+        ]
+        previous = evidence
+
+
+@pytest.mark.parametrize("stops", [1, 2])
+@run
+async def test_interrupted_presentation_retries_same_object_with_measured_start(
+    monkeypatch, stops,
+):
+    node, _, _, ctx, _ = commander_fixture(monkeypatch)
+    trial = node._watchdog_trial
+    calls = []
+    starts = [{"left_shoulder_pan_joint": value} for value in (0.5, 0.7)]
+
+    @module.handle_interruptions
+    async def present_object(self, object_id, *, fresh_plan=False):
+        assert trial.steps[self] is True
+        calls.append((object_id, fresh_plan, watchdog_replan_start.get()))
+        if len(calls) <= stops:
+            # The coordinator finished a new hold while canceling this goal.
+            trial.evidence = StandstillEvidence()
+            trial.measured_start = starts[len(calls) - 1]
+            raise ExecutionStoppedError(
+                "cancelled", group_name="left_manipulator"
+            )
+        return "arrived"
+
+    node._sensor_deadline.failure = lambda: None
+
+    async def nothing():
+        return None
+
+    ctx._node = ctx.node = node
+    ctx.param = lambda key: 1
+    ctx._raise_if_rig_safety_faulted = lambda: None
+    ctx._recover_after_laser_stop = nothing
+    ctx._safe_to_execute_condition = lambda: True
+    ctx._laser_break_generation_value = lambda: 0
+    ctx.log = lambda *args, **kwargs: None
+    assert await present_object(ctx, "same-object") == "arrived"
+    assert calls == [("same-object", False, None)] + [
+        ("same-object", True, start) for start in starts[:stops]
+    ]
+    assert not trial.steps
+    assert watchdog_replan_start.get() is None
+
+
+@pytest.mark.parametrize("presentation_active", [True, False])
+@run
+async def test_contained_storage_finishes_without_cancellation_or_replay(
+    monkeypatch, presentation_active,
+):
+    node, clock, events, left, right = commander_fixture(monkeypatch)
+    trial = node._watchdog_trial
+    stream = NS(failure=None)
+    node._sensor_deadline.failure = lambda: stream.failure
+    node._sensor_deadline.dispatch_status = lambda: (stream.failure, stream.failure is None)
+
+    def rearm():
+        stream.failure = None
+        events.append(("rearm", ""))
+
+    node._sensor_deadline.finish_trial_hold = rearm
+    left.active = left.presentation_safety_required = presentation_active
+    if not presentation_active:
+        left.goal = None
+        trial.steps.clear()
+    right.active = True
+    right.goal = NS(status=GoalStatus.STATUS_EXECUTING)
+    right._watchdog_storage_scope = node.watchdog_storage_motion
+    in_storage = asyncio.Event()
+    finish_storage = asyncio.Event()
+    new_storage = asyncio.Event()
+
+    @contained_storage_motion
+    async def return_from_cleanup(self):
+        in_storage.set()
+        await finish_storage.wait()
+        # Real return paths can send another mount-contained trajectory as
+        # part of the same operation. No dashboard commands are exempt.
+        with node.guard_robot_dispatch(trajectory_group=self.group_name):
+            events.append(("storage trajectory", self.name))
+
+    async def try_new_storage():
+        async with node.watchdog_storage_motion(left.group_name):
+            new_storage.set()
+
+    storage = asyncio.create_task(return_from_cleanup(right))
+    pending = None
+    try:
+        await asyncio.wait_for(in_storage.wait(), 2)
+        stream.failure = "timed out"
+        # The dispatch gate can be the first observer of the outage; it
+        # must latch the hold before putting any new presentation goal on wire.
+        with pytest.raises(ExecutionPreventedError):
+            with node.guard_robot_dispatch(trajectory_group=left.group_name):
+                pytest.fail("new presentation trajectory was admitted")
+        assert trial.held
+        assert events == ([("cancel", "left"), ("stop", "left")] if presentation_active else [])
+        if presentation_active:
+            left.goal.status = GoalStatus.STATUS_CANCELED
+            left.confirm = True
+        with pytest.raises(ExecutionPreventedError):
+            with node.guard_robot_dispatch():
+                pytest.fail("dashboard command was admitted")
+        right.presentation_safety_required = True
+        with pytest.raises(ExecutionPreventedError):
+            with node.guard_robot_dispatch(trajectory_group=right.group_name):
+                pytest.fail("storage exemption ignored the presentation scope")
+        right.presentation_safety_required = False
+        pending = asyncio.create_task(try_new_storage())
+        evidence = trial.evidence
+        for i in range(15):
+            clock.t = i / 100
+            samples(evidence, clock.t)
+        await asyncio.sleep(0.07)
+        assert not new_storage.is_set()
+        assert evidence.begin is None  # Contained operation hasn't finished.
+        finish_storage.set()
+        await asyncio.wait_for(storage, 2)
+        right.goal.status = GoalStatus.STATUS_SUCCEEDED
+        right.active = False
+        await asyncio.sleep(0.07)
+        assert evidence.begin is not None
+        for i in range(15, 110):
+            clock.t = i / 100
+            samples(evidence, clock.t)
+        assert not evidence.ready(clock.t, clock.t)
+        for i in range(110, 120):
+            clock.t = i / 100
+            samples(evidence, clock.t)
+        await asyncio.wait_for(trial.job, 2)
+        await asyncio.wait_for(pending, 2)
+        assert events == (
+            [("cancel", "left"), ("stop", "left")] if presentation_active else []
+        ) + [("storage trajectory", "right")] + (
+            [("play", "left")] if presentation_active else []
+        ) + [("rearm", "")]
+        assert not trial.held
+        assert not trial.storage_groups
+    finally:
+        for task in (storage, pending, trial.job):
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@run
+async def test_operator_stop_cancels_even_the_contained_arm(monkeypatch):
+    node, _, events, left, right = commander_fixture(monkeypatch)
+    right.active = True
+    right.goal = NS(status=GoalStatus.STATUS_EXECUTING)
+    trial = node._watchdog_trial
+    trial.storage_groups.add(right.group_name)
+    assert node._handle_sensor_gap("timed out") is None
+    assert events == [("cancel", "left"), ("stop", "left")]
+    node.request_execution_shutdown()
+    with pytest.raises(asyncio.CancelledError):
+        with node.guard_robot_dispatch(trajectory_group=right.group_name):
+            pytest.fail("storage goal admitted after operator stop")
+    assert events[-4:] == [
+        ("cancel", "left"), ("cancel", "right"), ("stop", "left"), ("stop", "right"),
+    ]
+    await asyncio.sleep(0)
+    assert trial.job is not None
+    await asyncio.wait_for(trial.job, 2)
+    assert not any(event[0] == "play" for event in events)
+
+
+@run
+async def test_default_gap_stops_both_arms_even_outside_presentation(monkeypatch):
+    node, _, events, left, right = commander_fixture(monkeypatch)
+    node._watchdog_trial = None
+    left.presentation_safety_required = right.presentation_safety_required = False
+    assert isinstance(node._handle_sensor_gap("timed out"), RigSafetyError)
+    assert events == [("cancel", "left"), ("stop", "left"), ("cancel", "right"), ("stop", "right")]
