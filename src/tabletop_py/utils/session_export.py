@@ -19,6 +19,8 @@ from dotenv import dotenv_values
 
 from tabletop_py.utils.export_inventory import (
     IMAGE_TYPES as IMAGE_TYPES,  # preserve the original module-level API
+)
+from tabletop_py.utils.export_inventory import (
     read_metadata,
     validate_manifest,
 )

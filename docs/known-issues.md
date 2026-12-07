@@ -196,9 +196,10 @@ path fixed and the stale `pio_sniffer` config removed.
 - **`bin/` scripts had no `-h|--help`** → **#27.**
 - **Per-node/interface parameters not in published docs** → **#28**
   (`docs/guide/parameters.md`).
-- **Missing FLIR GenICam reference**, **Foxglove layouts not in repo**, **setup
-  gaps** (git-lfs/jq, reboot after `usermod -aG docker`, platformio-core volume
-  ownership) → **#28** (`share/foxglove/*.json`, setup/usage docs).
+- **Missing FLIR GenICam reference** and **setup gaps** (git-lfs/jq, reboot
+  after `usermod -aG docker`, platformio-core volume ownership) → **#28**
+  (setup/usage docs). That PR also added layouts for Foxglove, which has
+  since been retired in favor of RViz and the noVNC dashboards.
 - **`tabletop_unbag` (PR #17) undocumented globally** → resolved in this PR:
   added to `CLAUDE.md`, `architecture.md` (§5.5), `cli.md`, and
   `usage.md` (*Converting recorded bags*); package detail stays in

@@ -78,7 +78,7 @@ class RandomChoiceAlternating(AlternatingTrialGenerator):
                 their assigned robots.
         """
         super().__init__(
-            "ordered_choice_alternating_trial_generator",
+            "random_choice_alternating_trial_generator",
             commander,
             grouped_object_ids,
             poses,

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Build TableTop components from the host
-# Usage: tt-build <colcon|microros> [options...]  — thin host wrapper; see bin/container/tt-build for the full option list
+# Usage: tt-build <colcon|microros> [options...]
+# See bin/container/tt-build for the full option list.
 # Wraps: docker compose run --rm builder tt-build
 # Runs on: host
 # Environment: TABLETOP_DIR
-# Notes: Uses the privileged `builder` service (/dev + platformio-core mounts) so
-#        the same wrapper can build the colcon workspace
-#        and the Teensy firmware.
+# Notes: Uses the privileged `builder` service for both the colcon workspace
+#        and the Teensy firmware (/dev and platformio-core mounts).
 
 set -eo pipefail
 

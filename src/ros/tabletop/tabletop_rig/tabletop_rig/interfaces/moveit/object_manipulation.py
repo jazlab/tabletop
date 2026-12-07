@@ -81,6 +81,7 @@ from tabletop_rig.utils.ros import (
     matrix_from_pose_msg,
     pose_stamped_msg,
 )
+from tabletop_rig.watchdog_trial import watchdog_replan_start
 
 _PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
 
@@ -1639,6 +1640,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         object_id: str,
         *,
         cache_trajectories: bool = True,
+        fresh_plan: bool = False,
     ):
         self.log(f"Resetting object {object_id}")
 
@@ -1684,10 +1686,11 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         # unless the previous reset attempt was interrupted and collisions
         # were allowed during the resetting
         pre_reset_complete = False
-        if not reset_interrupted or len(collisions_to_allow) == 0:
+        if not reset_interrupted or (not collisions_to_allow and not fresh_plan):
             kwargs = await self.plan_and_execute(
                 goal=config.start_goal,
                 cache_trajectories=False,
+                **({"use_cache": False} if fresh_plan else {}),
             )
             if cache_trajectories and kwargs is not None:
                 cache_kwargs.extend(kwargs)
@@ -1708,16 +1711,21 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 assert self._last_pre_reset_state is not None
                 await self.plan_and_execute(
                     goal=self._last_pre_reset_state,
-                    planning_pipeline="linear",
                     use_cache=False,
                     cache_trajectories=False,
+                    **({"planning_pipeline": "linear"} if collisions_to_allow else {}),
                 )
 
             reset_request = copy(config.reset_request)
             reset_request.use_cache = False
-            await self.plan_and_execute(
-                reset_request, cache_trajectories=False
-            )
+            # The standstill check is for the approach back to the reset
+            # start. The full reset now starts from that verified endpoint.
+            token = watchdog_replan_start.set(None) if fresh_plan else None
+            try:
+                await self.plan_and_execute(reset_request, cache_trajectories=False)
+            finally:
+                if token is not None:
+                    watchdog_replan_start.reset(token)
         finally:
             if len(modified_collisions) > 0:
                 self._moveit.disallow_collision(*zip(*modified_collisions))
@@ -2469,6 +2477,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         object_id: str,
         *,
         cache_trajectories: bool = True,
+        fresh_plan: bool = False,
     ):
         """Execute user-defined reset path (NEEDS_RESET/PRE_RESET → RESETTED).
 
@@ -2483,6 +2492,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         Args:
             object_id: Grid object ID to reset.
             cache_trajectories: Cache planned trajectories after reset.
+            fresh_plan: Bypass cached plans and restart at the saved reset start.
 
         Raises:
             StateTransitionError: Not in NEEDS_RESET or PRE_RESET state.
@@ -2490,7 +2500,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             ExecutionError: Execution failed.
         """
         await self._reset_object_impl(
-            object_id, cache_trajectories=cache_trajectories
+            object_id, cache_trajectories=cache_trajectories,
+            **({"fresh_plan": True} if fresh_plan else {}),
         )
 
     @validate_and_lock

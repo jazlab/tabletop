@@ -146,8 +146,8 @@ shown in Section 1. Retained for provenance; see the PRs and
   multi-platform `docker-bake.hcl`; `c_cpp_properties.json` cleanup.
 - **WT-K** (`#27`) — `-h|--help` for the `tt-*` scripts.
 - **WT-L** (`#28`) — `TeensySensor.msg` header; `deprecated/README.md`;
-  `docs/guide/parameters.md`; FLIR GenICam reference; committed Foxglove layouts;
-  setup-doc gaps.
+  `docs/guide/parameters.md`; FLIR GenICam reference; setup-doc gaps. Also
+  added Foxglove layouts at the time; those were removed when it was retired.
 - **WT-M** (`#26`) — eyelink TODOs resolved (stale-sample drain **validated on a
   live Eyelink**, 2026-06-30); `flic.py` custom-message TODO deferred (Section 2 · P3).
 

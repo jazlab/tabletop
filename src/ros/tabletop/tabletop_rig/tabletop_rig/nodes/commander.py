@@ -60,12 +60,12 @@ from moveit.core.robot_trajectory import (  # type: ignore[reportMissingModuleSo
     RobotTrajectory,
 )
 from moveit_msgs.msg import MoveItErrorCodes
+from rclpy.duration import Duration
 from rclpy.executors import (
     Executor,
     MultiThreadedExecutor,
     SingleThreadedExecutor,
 )
-from rclpy.duration import Duration
 from rclpy.experimental.events_executor import EventsExecutor
 from rclpy.qos import (
     DurabilityPolicy,
@@ -115,8 +115,15 @@ from tabletop_rig.safety_stream import (
     SafetyStreamDeadline,
 )
 from tabletop_rig.watchdog_trial import (
-    JOINTS, MAX_HOLD, TRIAL_DEADLINE, StandstillEvidence, WatchdogTrial,
-    validate_stopped_positions, watchdog_replan_start,
+    JOINTS,
+    MAX_HOLD,
+    PRESENTATION_STEPS,
+    TRIAL_DEADLINE,
+    WATCHDOG_REPLAN_STEPS,
+    StandstillEvidence,
+    WatchdogTrial,
+    validate_stopped_positions,
+    watchdog_replan_start,
 )
 
 _FATAL_UR_SAFETY_MODES = {
@@ -202,6 +209,10 @@ def _raise_if_execution_shutdown_requested(context) -> None:
         raise asyncio.CancelledError("Intentional task shutdown requested")
 
 
+class WatchdogDispatchHeldError(ExecutionPreventedError):
+    """The watchdog blocked a command before it was put on the wire."""
+
+
 def handle_interruptions(coro_fn):
     """Decorator for methods requiring safety-checked robot execution.
 
@@ -227,6 +238,18 @@ def handle_interruptions(coro_fn):
                 "'interruptions.max_attempts' parameter must be at least 1"
             )
         remaining = max_attempts
+        node = self.node if hasattr(self, "_node") else None
+
+        async def run_dashboard_recovery(recover):
+            while True:
+                if getattr(node, "_watchdog_trial", None) is not None:
+                    await node.wait_watchdog_hold()
+                try:
+                    return await recover()
+                except WatchdogDispatchHeldError:
+                    # A gap can start during a conventional laser recovery.
+                    # The rejected dashboard command was never submitted.
+                    await node.wait_watchdog_hold()
 
         async def wait_until_safe(phase: str) -> None:
             """Apply the safety gate immediately before each motion attempt."""
@@ -248,11 +271,8 @@ def handle_interruptions(coro_fn):
         excs: list[Exception] = []
         while remaining > 0:
             _raise_if_execution_shutdown_requested(self)
-            node = self.node if hasattr(self, "_node") else None
             trial = getattr(node, "_watchdog_trial", None)
-            if trial is not None:
-                await node.wait_watchdog_hold()
-            await self._recover_after_laser_stop()
+            await run_dashboard_recovery(self._recover_after_laser_stop)
             # The beam can break while the UR dashboard is being restored or
             # between attempts. Re-apply the stable-clear gate immediately
             # before every retry instead of relying on the original call's
@@ -260,15 +280,18 @@ def handle_interruptions(coro_fn):
             await wait_until_safe("before attempting")
             attempt_laser_generation = self._laser_break_generation_value()
             evidence = trial.evidence if trial is not None else None
-            resumable = coro_fn.__name__ in {"present_object", "unpresent_object"}
-            scope = node.watchdog_step(self, resumable) if trial is not None else nullcontext()
+            step = coro_fn.__name__
+            scope = node.watchdog_step(self, step) if trial is not None else nullcontext()
             entered_scope = False
             try:
                 with scope as snapshot:
                     entered_scope = True
                     if trial is not None:
                         evidence, _ = snapshot
-                    return await coro_fn(self, *args, **kwargs)
+                    result = await coro_fn(self, *args, **kwargs)
+                    if trial is not None:
+                        await node.wait_watchdog_hold()
+                    return result
             except ExecutionError as e:
                 # A real controller execution failure leaves the measured arm
                 # state indeterminate. Stop the whole rig instead of retrying
@@ -296,21 +319,23 @@ def handle_interruptions(coro_fn):
                     _raise_if_execution_shutdown_requested(self)
                 if (
                     trial is not None and not entered_scope
-                    and isinstance(e, ExecutionPreventedError) and node._watchdog_held()
+                    and isinstance(e, WatchdogDispatchHeldError)
                 ):
                     await node.wait_watchdog_hold()
                     continue
                 if trial is not None and trial.evidence is not evidence:
+                    if trial.restart_blocked is not None:
+                        await node.wait_watchdog_hold()
                     # Only audited absolute steps may retry a goal that moved.
                     # A pre-submit rejection never moved and can plan normally.
-                    if isinstance(e, ExecutionStoppedError) and resumable:
+                    if isinstance(e, ExecutionStoppedError) and step in WATCHDOG_REPLAN_STEPS:
                         while True:
                             await node.wait_watchdog_hold()
                             retry_evidence = trial.evidence
                             entered_retry = False
                             try:
                                 await wait_until_safe("after watchdog hold for")
-                                with node.watchdog_step(self, resumable) as snapshot:
+                                with node.watchdog_step(self, step) as snapshot:
                                     retry_evidence, measured = snapshot
                                     entered_retry = True
                                     if measured is None:
@@ -321,9 +346,11 @@ def handle_interruptions(coro_fn):
                                     )
                                     token = watchdog_replan_start.set(measured)
                                     try:
-                                        return await coro_fn(self, *args, **kwargs, fresh_plan=True)
+                                        result = await coro_fn(self, *args, **kwargs, fresh_plan=True)
                                     finally:
                                         watchdog_replan_start.reset(token)
+                                    await node.wait_watchdog_hold()
+                                    return result
                             except asyncio.CancelledError:
                                 raise
                             except Exception as exc:
@@ -340,16 +367,16 @@ def handle_interruptions(coro_fn):
                                         # A new hold, including one during the
                                         # resumed goal, needs its own evidence.
                                         continue
-                                raise node._latch_sensor_failure(
+                                await node._wait_watchdog_operator_stop(
                                     f"watchdog trial replan/execute failed: {exc}"
-                                ) from exc
+                                )
                     if isinstance(e, (ExecutionPreventedError, NotSafeToExecuteError)):
                         await node.wait_watchdog_hold()
                         if coro_fn.__name__ != "move":
                             continue
-                    raise node._latch_sensor_failure(
+                    await node._wait_watchdog_operator_stop(
                         f"watchdog trial cannot retry {coro_fn.__name__}: {e}"
-                    ) from e
+                    )
                 laser_event_observed = (
                     self._laser_stop_pending()
                     or not self._safe_to_execute_condition()
@@ -381,7 +408,7 @@ def handle_interruptions(coro_fn):
                 if remaining <= 0:
                     break
 
-                await self._recover_after_laser_stop()
+                await run_dashboard_recovery(self._recover_after_laser_stop)
                 if isinstance(
                     e,
                     (
@@ -409,7 +436,7 @@ def handle_interruptions(coro_fn):
                             f"interface.",
                             severity="WARN",
                         )
-                        await self._ur.reset()
+                        await run_dashboard_recovery(self._ur.reset)
 
                 self.log(
                     f"Reset successful, retrying '{coro_fn.__name__}' {remaining} more times",
@@ -812,7 +839,7 @@ class ManipulationContextManager(BaseInterface):
 
     @ensure_context
     @handle_interruptions
-    async def reset_object(self, object_id: str):
+    async def reset_object(self, object_id: str, *, fresh_plan=False):
         """Reset the object using its associated reset configuration.
 
         Args:
@@ -824,7 +851,10 @@ class ManipulationContextManager(BaseInterface):
             ExecutionError: If motion execution fails.
             NotSafeToExecuteError: If safety conditions not met.
         """
-        await self._manipulator.reset_object(object_id)
+        if fresh_plan:
+            await self._manipulator.reset_object(object_id, fresh_plan=True)
+        else:
+            await self._manipulator.reset_object(object_id)
 
     @ensure_context
     @handle_interruptions
@@ -1296,14 +1326,17 @@ class Commander(BaseNode):
                     if self._execution_shutdown_requested.is_set():
                         raise asyncio.CancelledError("Intentional task shutdown requested")
                     trial = self._watchdog_trial
-                    if trajectory_group is not None and not trial.closed and any(
-                        self._watchdog_can_finish_storage(trial, context)
-                        and context._manipulator.group_name == trajectory_group
-                        for context in self._manipulation_contexts.values()
+                    if (
+                        trajectory_group is not None and not trial.closed
+                        and trial.restart_blocked is None and any(
+                            self._watchdog_can_finish_storage(trial, context)
+                            and context._manipulator.group_name == trajectory_group
+                            for context in self._manipulation_contexts.values()
+                        )
                     ):
                         yield
                         return
-                    raise ExecutionPreventedError(
+                    raise WatchdogDispatchHeldError(
                         "Watchdog trial hold; dispatch blocked", group_name=trajectory_group or "both"
                     )
                 failure, enabled = self._sensor_deadline.dispatch_status()
@@ -1337,14 +1370,14 @@ class Commander(BaseNode):
         self.log("EXPERIMENTAL watchdog: 300 ms, supervised recovery enabled", severity="WARN")
 
     @contextmanager
-    def watchdog_step(self, context, resumable):
+    def watchdog_step(self, context, step):
         with self._robot_dispatch_lock:
             trial = self._watchdog_trial
             if trial.held:
-                raise ExecutionPreventedError(
+                raise WatchdogDispatchHeldError(
                     "Watchdog trial hold; step not started", group_name="both"
                 )
-            trial.steps[context] = resumable
+            trial.steps[context] = step
             snapshot = (trial.evidence, trial.measured_start)
         try:
             yield snapshot
@@ -1434,37 +1467,82 @@ class Commander(BaseNode):
                      *context._manipulator.watchdog_goal_snapshot())
                     for context in self._manipulation_contexts.values()
                 )
-                if all(
-                    not active or (
-                        not in_presentation and self._watchdog_can_finish_storage(trial, context)
+                paused = []
+                unsupported = []
+                for context, in_presentation, active, handle in snapshots:
+                    if not active or self._watchdog_can_finish_storage(trial, context):
+                        continue
+                    paused.append((context, handle))
+                    step = trial.steps.get(context)
+                    restartable = (
+                        step in PRESENTATION_STEPS if in_presentation
+                        else step == "reset_object"
                     )
-                    or (
-                        in_presentation and handle is not None and trial.steps.get(context) is True
-                    )
-                    for context, in_presentation, active, handle in snapshots
-                ):
-                    paused = tuple(
-                        (context, handle) for context, in_presentation, active, handle in snapshots
-                        if active and in_presentation
-                    )
-                    trial.held = True
-                    trial.evidence = StandstillEvidence()
-                    trial.measured_start = None
-                    trial.hold_id += 1
-                    trial.hold_breaks = 0
-                    trial.hold_laser_broken = None
+                    if handle is None or not restartable:
+                        group = context._manipulator.group_name
+                        goal_note = " (unconfirmed goal)" if handle is None else ""
+                        unsupported.append(f"{group}: {step or 'unknown step'}{goal_note}")
+                trial.restart_blocked = "; ".join(unsupported) or None
+                self._begin_watchdog_hold(trial)
         if paused is None:
             return self._latch_sensor_failure(failure)
         groups = ", ".join(context._manipulator.group_name for context, _ in paused)
-        self.log(f"Watchdog trial paused presentation groups: {groups or 'none'}; {failure}", severity="WARN")
-        try:
-            for context, _ in paused:
-                context._manipulator.stop_execution()
-                context._ur.stop_program(force=True)
-        except Exception as exc:
-            return self._latch_sensor_failure(f"watchdog stop request failed: {exc}")
+        self.log(f"Watchdog trial paused groups: {groups or 'none'}; {failure}", severity="WARN")
+        if trial.restart_blocked is not None:
+            self._stop_watchdog_motion(self._manipulation_contexts.values())
+        elif errors := self._stop_watchdog_motion(context for context, _ in paused):
+            with self._robot_dispatch_lock:
+                trial.restart_blocked = "; ".join(errors)
+            self._stop_watchdog_motion(self._manipulation_contexts.values())
         self._rig_safety_loop.call_soon_threadsafe(self._start_watchdog_recovery, paused)
         return None
+
+    @staticmethod
+    def _begin_watchdog_hold(trial):
+        trial.evidence = StandstillEvidence()
+        trial.measured_start = None
+        trial.hold_id += 1
+        trial.hold_breaks = 0
+        trial.hold_laser_broken = None
+        trial.held = True
+
+    def _stop_watchdog_motion(self, contexts):
+        errors = []
+        for context in contexts:
+            for stop in (context._manipulator.stop_execution,
+                         functools.partial(context._ur.stop_program, force=True)):
+                try:
+                    stop()
+                except Exception as exc:
+                    error = f"{context._manipulator.group_name}: watchdog stop request failed: {exc}"
+                    errors.append(error)
+                    self.log(error, severity="ERROR")
+        return errors
+
+    def _report_watchdog_restart_blocked(self):
+        trial = self._watchdog_trial
+        self.log(f"Watchdog trial: restart blocked; recording remains open: {trial.restart_blocked}", severity="ERROR")
+        self.publish_task_detail(
+            "watchdog_restart_blocked", hold_id=trial.hold_id,
+            active_attempts=trial.interrupted_trials,
+            received_laser_breaks=trial.hold_breaks, error=trial.restart_blocked,
+        )
+
+    def _block_watchdog_restart(self, reason):
+        with self._robot_dispatch_lock:
+            trial = self._watchdog_trial
+            if trial.restart_blocked is not None or trial.closed:
+                return
+            trial.restart_blocked = reason
+            if not trial.held:
+                self._begin_watchdog_hold(trial)
+        self._stop_watchdog_motion(self._manipulation_contexts.values())
+        self._report_watchdog_restart_blocked()
+
+    async def _wait_watchdog_operator_stop(self, reason):
+        self._block_watchdog_restart(reason)
+        await self.wait_watchdog_hold()
+        raise asyncio.CancelledError("Stopped during watchdog hold")
 
     def _start_watchdog_recovery(self, paused):
         trial = self._watchdog_trial
@@ -1475,7 +1553,10 @@ class Commander(BaseNode):
                 paused_groups=[context._manipulator.group_name for context, _ in paused],
                 active_attempts=trial.interrupted_trials,
             )
-            trial.job = asyncio.create_task(self._recover_watchdog_hold(paused))
+            if trial.restart_blocked is None:
+                trial.job = asyncio.create_task(self._recover_watchdog_hold(paused))
+            else:
+                self._report_watchdog_restart_blocked()
 
     async def _ensure_watchdog_sync(self) -> None:
         """Confirm reference TTL is advancing while motion is still held."""
@@ -1500,6 +1581,7 @@ class Commander(BaseNode):
             or self._execution_shutdown_requested.is_set()
             or not self._watchdog_held()
             or self._watchdog_trial.closed
+            or self._watchdog_trial.restart_blocked is not None
             or not self._teensy.safe_to_execute
             or not self._watchdog_trial.evidence.ready(
                 time.monotonic(), self.get_clock().now().nanoseconds * 1e-9
@@ -1581,12 +1663,7 @@ class Commander(BaseNode):
             )
             raise
         except Exception as exc:
-            self._latch_sensor_failure(f"watchdog trial aborted: {type(exc).__name__}: {exc}")
-            self.publish_task_detail(
-                "watchdog_failed", hold_id=trial.hold_id,
-                active_attempts=trial.interrupted_trials,
-                received_laser_breaks=trial.hold_breaks, error=str(exc),
-            )
+            self._block_watchdog_restart(f"watchdog trial recovery failed: {type(exc).__name__}: {exc}")
 
     def _validate_watchdog_plan_state(self, measured):
         if len(measured) != 2 * len(JOINTS):

@@ -17,6 +17,8 @@ JOINTS = (
     "wrist_3_joint",
 )
 watchdog_replan_start = ContextVar("watchdog_replan_start", default=None)
+PRESENTATION_STEPS = frozenset({"present_object", "unpresent_object"})
+WATCHDOG_REPLAN_STEPS = PRESENTATION_STEPS | {"reset_object"}
 
 
 def validate_stopped_positions(expected, observed):
@@ -138,6 +140,7 @@ class WatchdogTrial:
     def __init__(self):
         self.evidence = None
         self.held = False
+        self.restart_blocked: str | None = None
         self.steps = {}
         self.storage_groups: set[str] = set()
         self.job = None

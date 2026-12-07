@@ -35,7 +35,8 @@ class AlternatingTrialGenerator(BaseTrialGenerator):
             ) - self.commander.reachable_object_ids(group_name)
             if not_reachable:
                 raise ValueError(
-                    f"group_object_ids contains objects not reachable by robot {group_name}: {not_reachable}"
+                    "group_object_ids contains objects not reachable by robot "
+                    f"{group_name}: {not_reachable}"
                 )
 
         # Check that num_trials is valid

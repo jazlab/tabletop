@@ -1,8 +1,7 @@
 """Ordered choice trial generator for behavioral experiments.
 
 This module provides a trial generator that cycles through all
-combinations of trial parameters in a deterministic order. Uses
-itertools.product to create a full factorial design.
+combinations of trial parameters in a deterministic order.
 
 With skip_failed=True (the default) the generator is non-adaptive and
 ignores feedback; with skip_failed=False it retries a failed trial instead
@@ -38,8 +37,8 @@ class OrderedChoiceAlternating(AlternatingTrialGenerator):
     design for each group and iterates through combinations, wrapping when
     necessary.
 
-    Parameter order in the product (fastest to slowest varying):
-    occlude -> pose -> arm -> object_id
+    Parameters vary from fastest to slowest within each group:
+    object_id -> arm -> pose -> occlude.
 
     Failed conditions are retried only when skip_failed is False.
 
@@ -97,9 +96,8 @@ class OrderedChoiceAlternating(AlternatingTrialGenerator):
     def init_iterator(self, group_name: str) -> Iterator[TrialSpec]:
         """Create an infinite iterator for a specific robot group.
 
-        Cycles through all parameter combinations for the group in order:
-        occlude -> pose -> arm -> object_id. Automatically loops when
-        exhausted.
+        Iterates over occlusion, pose, arm, and object in nested loops,
+        with object changing fastest. Wraps after the last combination.
 
         Args:
             group_name: Name of the robot group for which to create iterator.

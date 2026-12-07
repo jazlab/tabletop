@@ -9,14 +9,20 @@ from tabletop_tasks.trial_generators.base import TrialFeedback
 
 
 @pytest.mark.parametrize(
-    "generator_class, occlusion",
+    "generator_class, occlusion, logger_name",
     [
-        (OrderedChoiceAlternating, {"occlude": [True]}),
-        (RandomChoiceAlternating, {"occlude_prob": 1.0}),
+        (
+            OrderedChoiceAlternating, {"occlude": [True]},
+            "ordered_choice_alternating_trial_generator",
+        ),
+        (
+            RandomChoiceAlternating, {"occlude_prob": 1.0},
+            "random_choice_alternating_trial_generator",
+        ),
     ],
 )
 def test_generator_retry_does_not_reuse_a_finalized_trial_number(
-    generator_class, occlusion
+    generator_class, occlusion, logger_name
 ):
     commander = MagicMock()
     commander.reachable_object_ids.return_value = {"object_a"}
@@ -34,6 +40,9 @@ def test_generator_retry_does_not_reuse_a_finalized_trial_number(
         num_trials=1,
         skip_failed=False,
         **occlusion,
+    )
+    commander.get_logger.return_value.get_child.assert_called_once_with(
+        logger_name
     )
     first = next(generator)
     generator.send(first, None)

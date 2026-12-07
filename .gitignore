@@ -52,7 +52,7 @@ flic.db
 *.mp4
 *.gif
 
-# Foxglove extension
+# Legacy Foxglove build artifacts
 *.foxe
 
 # Bags

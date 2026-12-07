@@ -42,7 +42,6 @@ tt-build colcon -m     # --only-modules
 
 # Build/upload the Teensy firmware (PlatformIO)
 tt-build microros
-
 ```
 
 Other useful colcon flags: `-w/--workers N` (low-memory systems),
