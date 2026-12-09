@@ -48,6 +48,7 @@ constructor. Available configs:
 | --- | --- | --- |
 | `foraging_ordered.yaml` / `foraging_random.yaml` | ForagingTask | ordered / randomized trials |
 | `invariant_affordance.yaml` | InvariantAffordanceTask | Designated left/right objects, 1 s reveal, brisk bounded reposition, then sound + both buzzers |
+| `invariant_affordance_half_speed.yaml` | InvariantAffordanceTask | Identical invariant-affordance task with velocity and acceleration limits reduced to 5% of the production values |
 | `present_ordered.yaml` / `present_random.yaml` | PresentTask | ordered / randomized presentation |
 | `smooth_pursuit_random.yaml` | SmoothPursuitTask | random waypoints |
 | `smooth_pursuit_spiral{,_test}.yaml` | SmoothPursuitTask | helical trajectory |
@@ -353,6 +354,40 @@ do not match. Generated real configurations explicitly install compatible PASS
 branches and exclude unavailable, stale, or missing mounts. PRE_FETCH can
 therefore reuse the deterministic branch and trajectory cache used by the
 stable baseline; a cache miss still runs normal collision-checked planning.
+
+### Build a faster trajectory cache offline
+
+Use `tt-cache-build` while the real rig is idle. It runs the supplied foraging
+task in a separate Docker mock with networking disabled, no hardware devices,
+and the workspace mounted read-only. It never swaps in the resulting cache.
+The source cache can be the standard one or an earlier candidate.
+
+```bash
+source setup.bash
+tt-cache-build .cache/tabletop/foraging_real_25_view1_response5.yaml \
+  --planning-time 5 --attempts 8
+```
+
+For a quick end-to-end check, add `--trials 8 --max-routes 8 --attempts 2`
+instead of `--attempts 8`. Without `--trials`, an ordered task replays enough
+trials to cover its configured conditions and the wraparound between objects.
+This preserves stimulus and response timing, so the replay itself can take a
+while. The search then tries the longest eligible motions first. Specify
+`--source-cache /path/to/previous/cache-root` to seed from a different cache,
+and `--commander-config` if the real task uses different Commander parameters.
+
+Each run gets a fresh `.cache/tabletop-cache-builds/candidate-*` directory
+containing the copied native cache, mock logs, and `report.json`. The report
+records replay coverage and failures, planner attempts, and timings for routes
+that beat the existing one. Cache entries are checked with the original goal,
+the original motion limits, and the mock collision scenes captured during
+replay. Explicitly straight-line or non-cacheable moves are left alone.
+A run without `complete.json` is incomplete. Even a complete candidate has
+not been validated on hardware, and its per-route gains are **not** a measured
+ITI improvement. Compare it with the old cache in mock before considering a
+real-rig test. If you later promote a candidate, use only its
+`trajectory_cache/` subtree; the run directory also contains mock-only
+configuration and planning-scene files.
 
 When a finite object-interaction task ends, it occludes the glass, locks both
 arms, returns staged objects to their mounts, and skips the unnecessary final
