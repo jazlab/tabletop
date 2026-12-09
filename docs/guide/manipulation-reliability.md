@@ -166,8 +166,9 @@ independently verified and approved hardware safeguards on both arms. It
 also requires independent containment of fetch and return motion if the PC,
 Teensy, or their communication fails. It does not change the default. After
 startup, a 300 ms Teensy receipt gap holds new motion and stops active
-presentation trajectories (including approach and departure) and standalone
-object resets. An already started, independently contained fetch or return
+presentation trajectories (including approach and departure), standalone
+object resets, and the move to the reset station during between-trial cleanup.
+An already started, independently contained fetch or return
 outside the presentation gate can finish during a recoverable hold. A gap in
 an unknown active operation, an unconfirmed goal, or a failed watchdog
 recovery instead requests a stop on both arms, blocks new motion, and keeps
@@ -189,9 +190,13 @@ interval start. Only stopped arms with a supported interrupted step can replay t
 External Control program. Recovery never unlocks or resets UR safety, and an
 unaffected arm's program is not stopped or replayed. The interrupted step replans
 with the cache disabled and verifies the new trajectory starts at the
-measured joint positions. An interrupted reset first replans back to the
-saved start of the reset, then runs the full reset sequence from there. The
-300 ms receipt deadline stays active for the
+measured joint positions. For an interruption on the way to the reset station
+during cleanup, the code rechecks the attachment in the planning scene,
+replans to the normal reset start, and runs the full reset before continuing
+cleanup. It does not replay the trial. That checkpoint does not cover motion
+in contact with the reset fixture. A standalone reset interrupted after
+reaching its start replans back to its saved start before executing the full
+reset. The 300 ms receipt deadline stays active for the
 opt-in session. Each later hold must independently verify standstill and a
 new one-second clear interval; the separate 100 ms freshness check for
 recovery evidence is unchanged.

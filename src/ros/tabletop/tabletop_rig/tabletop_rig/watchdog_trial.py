@@ -18,7 +18,8 @@ JOINTS = (
 )
 watchdog_replan_start = ContextVar("watchdog_replan_start", default=None)
 PRESENTATION_STEPS = frozenset({"present_object", "unpresent_object"})
-WATCHDOG_REPLAN_STEPS = PRESENTATION_STEPS | {"reset_object"}
+OBJECT_RESET_STEPS = frozenset({"reset_object", "_reset_approach"})
+WATCHDOG_REPLAN_STEPS = PRESENTATION_STEPS | OBJECT_RESET_STEPS
 
 
 def validate_stopped_positions(expected, observed):

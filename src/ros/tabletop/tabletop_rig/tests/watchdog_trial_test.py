@@ -10,6 +10,7 @@ from action_msgs.msg import GoalStatus
 from tabletop_rig.exceptions import (
     ExecutionPreventedError,
     ExecutionStoppedError,
+    PlanningError,
     RigSafetyError,
 )
 from tabletop_rig.interfaces.moveit.object_manipulation import (
@@ -305,7 +306,8 @@ async def test_actual_hold_and_replay_guard(monkeypatch, case):
 
 
 @pytest.mark.parametrize(
-    "failure", ["unknown_goal", "unapproved_step", "unapproved_after_recovery"]
+    "failure", ["unknown_goal", "unapproved_step", "unapproved_after_recovery",
+                "reset_contact", "approach_in_presentation"]
 )
 @run
 async def test_unsupported_pause_stops_both_without_replay(
@@ -318,6 +320,11 @@ async def test_unsupported_pause_stops_both_without_replay(
         right.active = right.presentation_safety_required = True
         right.goal = NS(status=GoalStatus.STATUS_EXECUTING)
         node._watchdog_trial.steps[right] = "move"
+        if failure == "reset_contact":
+            right.presentation_safety_required = False
+            node._watchdog_trial.steps[right] = "reset_manipulation"
+        if failure == "approach_in_presentation":
+            node._watchdog_trial.steps[right] = "_reset_approach"
         if failure == "unapproved_after_recovery":
             node._watchdog_trial.evidence = StandstillEvidence()
             node._watchdog_trial.measured_start = {"left_shoulder_pan_joint": 0.5}
@@ -419,6 +426,7 @@ async def test_interrupted_step_retries_same_object_with_measured_start(
 ):
     node, _, _, ctx, _ = commander_fixture(monkeypatch)
     trial = node._watchdog_trial
+    trial.steps.clear()  # No outer operation for this direct call.
     calls = []
     starts = [{"left_shoulder_pan_joint": value} for value in (0.5, 0.7)]
 
@@ -579,6 +587,151 @@ async def test_mid_reset_replans_to_saved_start_before_full_reset(allow_contact)
     assert start is None
     assert calls[2:] == (["restore collisions"] if allow_contact else [])
     assert manipulator._manipulation_state is ManipulationState.RESETTED
+
+
+@pytest.mark.parametrize("outcome", ["success", "attachment_changed", "no_path"])
+@run
+async def test_cleanup_reset_approach_recovers_without_replaying_cleanup(
+    monkeypatch, outcome,
+):
+    node, clock, events, left, right = commander_fixture(monkeypatch)
+    trial = node._watchdog_trial
+    left.active = False
+    left.goal = None
+    trial.steps.clear()
+    stream = NS(failure=None)
+    node._sensor_deadline.failure = lambda: stream.failure
+
+    def rearm():
+        stream.failure = None
+        events.append(("rearm", ""))
+
+    node._sensor_deadline.finish_trial_hold = rearm
+    ctx = object.__new__(module.ManipulationContextManager)
+    ctx._node = node
+    ctx._entered_context, ctx._exited_context = True, False
+    ctx._force_presentation_safety = False
+    ctx._execution_shutdown_requested = node._execution_shutdown_requested
+    ctx._rig_safety_fault_getter = lambda: None
+    ctx._laser_break_generation_value = lambda: 0
+    ctx.param = lambda key: 1
+    ctx.log = lambda *args, **kwargs: None
+    ctx._ur = right
+    ctx._teensy = node._teensy
+
+    async def no_laser_stop():
+        pass
+
+    ctx._recover_after_laser_stop = no_laser_stop
+    reset_request = NS(use_cache=True)
+    held_object = "big_object_5"
+    approach_active = asyncio.Event()
+    cancel_acknowledged = asyncio.Event()
+    checkpoint = object()
+    plans = []
+
+    async def plan_and_execute(request=None, *, goal=None, cache_trajectories=False, **kwargs):
+        plans.append((goal, kwargs, watchdog_replan_start.get()))
+        if len(plans) == 1:
+            assert trial.steps[ctx] == "_reset_approach"
+            right.active = True
+            right.goal = NS(status=GoalStatus.STATUS_EXECUTING)
+            approach_active.set()
+            await cancel_acknowledged.wait()
+            raise ExecutionStoppedError("cancelled", group_name=right.group_name)
+        if goal == "reset-start":
+            assert trial.steps[ctx] == "_reset_approach"
+            if outcome == "no_path":
+                raise PlanningError("no valid path", group_name=right.group_name)
+        else:
+            assert trial.steps[ctx] == "reset_manipulation"
+            assert m._manipulation_state is ManipulationState.PRE_RESET
+            assert m._last_pre_reset_state is checkpoint
+            assert request is not reset_request and not request.use_cache
+
+    async def return_object(object_id, **kwargs):
+        assert trial.steps[ctx] == "reset_manipulation"
+        assert m._manipulation_state is ManipulationState.RESETTED
+        assert object_id == held_object
+        events.append(("return", object_id))
+
+    m = NS(
+        _current_manipulation_id=held_object,
+        _manipulation_state=ManipulationState.NEEDS_RESET,
+        _last_pre_reset_state=None,
+        _presentation_region_acquired=False,
+        presentation_region_active=False,
+        group_name=right.group_name,
+        _manipulation_lock=asyncio.Lock(),
+        _validate_manipulation_state=lambda: None,
+        _validate_target_object=lambda *args, **kwargs: None,
+        _get_attached_object_id=lambda: None if outcome == "attachment_changed" else held_object,
+        _get_reset_config=lambda _: NS(
+            start_goal="reset-start", reset_request=reset_request,
+            object_allowed_collision_ids=None, additional_allowed_collisions=None,
+        ),
+        _moveit=NS(get_current_state=lambda: checkpoint),
+        _return_object_impl=return_object,
+        plan_and_execute=plan_and_execute,
+        watchdog_goal_snapshot=right.watchdog_goal_snapshot,
+        stop_execution=right.stop_execution,
+        log=ctx.log,
+    )
+    for method in ("reset_manipulation", "_reset_manipulation_impl", "_reset_object_impl",
+                   "_plan_reset_approach"):
+        setattr(m, method, getattr(ObjectManipulationInterface, method).__get__(m))
+    ctx._manipulator = m
+    node._manipulation_contexts["right"] = ctx
+    pending = asyncio.create_task(ctx.reset_manipulation())
+    try:
+        await asyncio.wait_for(approach_active.wait(), 1)
+        stream.failure = "timed out"
+        assert node._handle_sensor_gap(stream.failure) is None
+        assert trial.held and trial.restart_blocked is None
+        assert events == [("cancel", "right"), ("stop", "right")]
+        right.goal.status = GoalStatus.STATUS_CANCELED
+        right.active, right.confirm = False, True
+        cancel_acknowledged.set()
+        for i in range(20):
+            clock.t = i / 100
+            samples(trial.evidence, clock.t)
+        await asyncio.sleep(0.07)
+        assert trial.evidence.begin is not None
+        for i in range(20, 110):
+            clock.t = i / 100
+            samples(trial.evidence, clock.t)
+        assert not trial.evidence.ready(clock.t, clock.t)
+        assert plans == [("reset-start", {}, None)]
+        for i in range(110, 125):
+            clock.t = i / 100
+            samples(trial.evidence, clock.t)
+        await asyncio.wait_for(trial.job, 1)
+        if outcome == "success":
+            await asyncio.wait_for(pending, 1)
+            assert plans == [
+                ("reset-start", {}, None),
+                ("reset-start", {"use_cache": False}, trial.measured_start),
+                (None, {}, None),
+            ]
+            assert events[-3:] == [("play", "right"), ("rearm", ""), ("return", held_object)]
+            assert not trial.steps
+        else:
+            for _ in range(30):
+                if trial.restart_blocked:
+                    break
+                await asyncio.sleep(0.02)
+            assert trial.held and trial.restart_blocked
+            assert ("verify reset approach checkpoint" if outcome == "attachment_changed"
+                    else "no valid path") in trial.restart_blocked
+            assert len(plans) == (1 if outcome == "attachment_changed" else 2)
+            assert not any(event[0] == "return" for event in events)
+            assert not pending.done()
+    finally:
+        for task in (pending, trial.job):
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("presentation_active", [True, False])

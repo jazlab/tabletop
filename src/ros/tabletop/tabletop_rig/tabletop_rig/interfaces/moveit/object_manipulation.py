@@ -31,7 +31,7 @@ import os
 import pickle
 import threading
 import traceback
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from copy import copy
 from enum import IntEnum
@@ -84,6 +84,9 @@ from tabletop_rig.utils.ros import (
 from tabletop_rig.watchdog_trial import watchdog_replan_start
 
 _PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
+ResetApproach = Callable[
+    [str, PlanGoalT], Awaitable[list[TrajectoryCacheKwargs] | None]
+]
 
 
 def contained_storage_motion(coro_fn):
@@ -1635,12 +1638,34 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             **({"fresh_plan": True} if fresh_plan else {}),
         )
 
+    async def _plan_reset_approach(
+        self, object_id: str, goal: PlanGoalT, *, fresh_plan: bool
+    ) -> list[TrajectoryCacheKwargs] | None:
+        if fresh_plan:
+            self._validate_target_object(object_id, expect_grid_object=True)
+            if (
+                self._manipulation_state != ManipulationState.NEEDS_RESET
+                or self._last_pre_reset_state is not None
+                or self._current_manipulation_id != object_id
+                or self._get_attached_object_id() != object_id
+            ):
+                raise ObjectManipulationError(
+                    f"Cannot verify reset approach checkpoint for {object_id}",
+                    group_name=self.group_name,
+                )
+        return await self.plan_and_execute(
+            goal=goal,
+            cache_trajectories=False,
+            **({"use_cache": False} if fresh_plan else {}),
+        )
+
     async def _reset_object_impl(
         self,
         object_id: str,
         *,
         cache_trajectories: bool = True,
         fresh_plan: bool = False,
+        reset_approach: ResetApproach | None = None,
     ):
         self.log(f"Resetting object {object_id}")
 
@@ -1687,11 +1712,18 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         # were allowed during the resetting
         pre_reset_complete = False
         if not reset_interrupted or (not collisions_to_allow and not fresh_plan):
-            kwargs = await self.plan_and_execute(
-                goal=config.start_goal,
-                cache_trajectories=False,
-                **({"use_cache": False} if fresh_plan else {}),
-            )
+            if (
+                reset_approach is not None
+                and not reset_interrupted
+                and not fresh_plan
+            ):
+                kwargs = await reset_approach(object_id, config.start_goal)
+            else:
+                kwargs = await self.plan_and_execute(
+                    goal=config.start_goal,
+                    cache_trajectories=False,
+                    **({"use_cache": False} if fresh_plan else {}),
+                )
             if cache_trajectories and kwargs is not None:
                 cache_kwargs.extend(kwargs)
 
@@ -2234,7 +2266,11 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             )
 
     async def _reset_manipulation_impl(
-        self, *, reset_to_idle: bool, cache_trajectories: bool = True
+        self,
+        *,
+        reset_to_idle: bool,
+        cache_trajectories: bool = True,
+        reset_approach: ResetApproach | None = None,
     ):
         self.log("Resetting object manipulation")
 
@@ -2324,7 +2360,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             ):
                 try:
                     await self._reset_object_impl(
-                        object_id, cache_trajectories=cache_trajectories
+                        object_id,
+                        cache_trajectories=cache_trajectories,
+                        reset_approach=reset_approach,
                     )
                 except PlanningError:
                     goal = self._get_state_goal(
@@ -2334,7 +2372,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                         goal=goal, cache_trajectories=False
                     )
                     await self._reset_object_impl(
-                        object_id, cache_trajectories=cache_trajectories
+                        object_id,
+                        cache_trajectories=cache_trajectories,
+                        reset_approach=reset_approach,
                     )
 
             # Return object
@@ -2629,7 +2669,11 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
 
     @validate_and_lock
     async def reset_manipulation(
-        self, *, reset_to_idle: bool = False, cache_trajectories: bool = True
+        self,
+        *,
+        reset_to_idle: bool = False,
+        cache_trajectories: bool = True,
+        reset_approach: ResetApproach | None = None,
     ) -> None:
         """Recover manipulation state and optionally move to idle.
 
@@ -2644,6 +2688,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             reset_to_idle: Move to idle configuration after returning
                 object (if attached).
             cache_trajectories: Cache planned trajectories during reset.
+            reset_approach: Optional supervised recovery for the approach only.
 
         Raises:
             PlanningError: Planning failed even after fallback strategies
@@ -2651,7 +2696,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             ExecutionError: Execution failed.
         """
         await self._reset_manipulation_impl(
-            reset_to_idle=reset_to_idle, cache_trajectories=cache_trajectories
+            reset_to_idle=reset_to_idle,
+            cache_trajectories=cache_trajectories,
+            reset_approach=reset_approach,
         )
 
     # def destroy_interface(self):

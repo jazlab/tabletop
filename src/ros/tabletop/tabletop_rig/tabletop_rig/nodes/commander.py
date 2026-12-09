@@ -106,6 +106,10 @@ from tabletop_rig.interfaces.moveit.object_manipulation import (
     ManipulationState,
     ObjectManipulationInterface,
 )
+from tabletop_rig.interfaces.moveit.requests import (
+    PlanGoalT,
+    TrajectoryCacheKwargs,
+)
 from tabletop_rig.interfaces.sound import SoundInterface
 from tabletop_rig.interfaces.teensy import TeensyInterface
 from tabletop_rig.interfaces.ur import URInterface
@@ -117,6 +121,7 @@ from tabletop_rig.safety_stream import (
 from tabletop_rig.watchdog_trial import (
     JOINTS,
     MAX_HOLD,
+    OBJECT_RESET_STEPS,
     PRESENTATION_STEPS,
     TRIAL_DEADLINE,
     WATCHDOG_REPLAN_STEPS,
@@ -878,7 +883,21 @@ class ManipulationContextManager(BaseInterface):
 
         Then, move to idle position.
         """
-        await self._manipulator.reset_manipulation(reset_to_idle=reset_to_idle)
+        if getattr(self.node, "_watchdog_trial", None) is not None:
+            await self._manipulator.reset_manipulation(
+                reset_to_idle=reset_to_idle, reset_approach=self._reset_approach
+            )
+        else:
+            await self._manipulator.reset_manipulation(reset_to_idle=reset_to_idle)
+
+    @handle_interruptions
+    async def _reset_approach(
+        self, object_id: str, goal: PlanGoalT, *, fresh_plan: bool = False
+    ) -> list[TrajectoryCacheKwargs] | None:
+        """Retry just the approach, while the outer cleanup keeps its state."""
+        return await self._manipulator._plan_reset_approach(
+            object_id, goal, fresh_plan=fresh_plan
+        )
 
     async def _reset(
         self,
@@ -1377,13 +1396,17 @@ class Commander(BaseNode):
                 raise WatchdogDispatchHeldError(
                     "Watchdog trial hold; step not started", group_name="both"
                 )
+            previous_step = trial.steps.get(context)
             trial.steps[context] = step
             snapshot = (trial.evidence, trial.measured_start)
         try:
             yield snapshot
         finally:
             with self._robot_dispatch_lock:
-                trial.steps.pop(context, None)
+                if previous_step is None:
+                    trial.steps.pop(context, None)
+                else:
+                    trial.steps[context] = previous_step
 
     async def wait_watchdog_hold(self):
         while self._watchdog_held():
@@ -1476,7 +1499,7 @@ class Commander(BaseNode):
                     step = trial.steps.get(context)
                     restartable = (
                         step in PRESENTATION_STEPS if in_presentation
-                        else step == "reset_object"
+                        else step in OBJECT_RESET_STEPS
                     )
                     if handle is None or not restartable:
                         group = context._manipulator.group_name
