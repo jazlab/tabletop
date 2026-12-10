@@ -1,4 +1,4 @@
-"""Training and evaluation pipeline for gaze estimation models.
+"""Deprecated legacy training. For new studies use gaze.pupil_corrected.
 
 This module provides the training loop, evaluation metrics, and full
 training pipeline for gaze estimation models. Supports K-fold cross-
@@ -34,6 +34,7 @@ import torch.nn as nn
 import torch.optim as optim
 import yaml
 
+from tabletop_py.gaze.legacy_outputs import prediction_path
 from tabletop_py.gaze.predict import evaluate
 from tabletop_py.gaze.utils import (
     configure_torch_dtype,
@@ -301,7 +302,9 @@ def train_and_evaluate(
         ],  # type: ignore
     )
     df.to_csv(
-        os.path.join(session_dir, config["predictions"]["filename"]),
+        prediction_path(
+            session_dir, config["predictions"]["filename"], held_out=True
+        ),
         index=False,
     )
 
@@ -334,7 +337,12 @@ def main(args=None):
         level=logging.INFO, format="%(levelname)s - %(message)s"
     )
 
-    parser = argparse.ArgumentParser(description="Train gaze estimation model")
+    logger.warning(
+        "Deprecated legacy trainer; use tt-gaze-align-pursuit and tt-gaze-fit-pupil for new studies."
+    )
+    parser = argparse.ArgumentParser(
+        description="Train gaze estimation model (legacy)"
+    )
     parser.add_argument(
         "-d",
         "--session-dir",
