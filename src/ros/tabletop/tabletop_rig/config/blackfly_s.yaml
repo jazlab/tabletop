@@ -174,10 +174,10 @@ parameters:
     type: float # microseconds
     node: AutoAlgorithmControl/AutoExposureExposureTimeUpperLimit
   - name: auto_exposure_min_gain
-    type: float # microseconds
+    type: float # dB
     node: AutoAlgorithmControl/AutoExposureGainLowerLimit
-  - name: auto_exposure_min_gain
-    type: float # microseconds
+  - name: auto_exposure_max_gain
+    type: float # dB
     node: AutoAlgorithmControl/AutoExposureGainUpperLimit
   #
   # --------- chunk control
