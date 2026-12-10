@@ -114,11 +114,10 @@ async def run_tasks(commander: Commander, config_file: str) -> None:
     )
     if watchdog_trial and (
         os.environ.get("TABLETOP_REQUIRE_FLIR_PREFLIGHT") != "true"
-        or len(tasks) != 1
-        or tasks[0]["class"] != "ForagingTask"
+        or not tasks
     ):
         raise ValueError(
-            "Watchdog recovery test requires one recorded ForagingTask"
+            "Watchdog recovery testing requires a recorded task run"
         )
     allow_pursuit_wall = (
         len(tasks) == 1

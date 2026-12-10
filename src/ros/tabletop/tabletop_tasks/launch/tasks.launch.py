@@ -90,7 +90,7 @@ def declare_arguments():
             "watchdog_recovery_test",
             default_value="false",
             choices=["true", "false"],
-            description="Supervised recorded foraging test; independent safeguards required",
+            description="Supervised recorded motion recovery test; independent safeguards required",
         ),
         DeclareLaunchArgument(
             "rosbag_log_level",

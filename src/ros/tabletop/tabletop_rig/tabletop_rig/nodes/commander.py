@@ -55,11 +55,14 @@ from typing import Any, Literal, Optional, Self
 import rclpy
 import rclpy.utilities
 from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
 from mingus.containers import Note
+from moveit.core.robot_state import RobotState
 from moveit.core.robot_trajectory import (  # type: ignore[reportMissingModuleSource]
     RobotTrajectory,
 )
 from moveit_msgs.msg import MoveItErrorCodes
+from pydantic import ValidationError
 from rclpy.duration import Duration
 from rclpy.executors import (
     Executor,
@@ -108,6 +111,7 @@ from tabletop_rig.interfaces.moveit.object_manipulation import (
 )
 from tabletop_rig.interfaces.moveit.requests import (
     PlanGoalT,
+    PlanRequest,
     TrajectoryCacheKwargs,
 )
 from tabletop_rig.interfaces.sound import SoundInterface
@@ -119,6 +123,7 @@ from tabletop_rig.safety_stream import (
     SafetyStreamDeadline,
 )
 from tabletop_rig.watchdog_trial import (
+    FIXED_TARGET_MOVE,
     JOINTS,
     MAX_HOLD,
     OBJECT_RESET_STEPS,
@@ -218,6 +223,43 @@ class WatchdogDispatchHeldError(ExecutionPreventedError):
     """The watchdog blocked a command before it was put on the wire."""
 
 
+def _fixed_target_watchdog_request(args, kwargs, *, planning_frame, pose_link):
+    """Freeze one absolute goal, never reinterpret a path or relative goal."""
+    if len(args) > 1 or (args and "request" in kwargs):
+        return None
+    options = dict(kwargs)
+    request = args[0] if args else options.pop("request", None)
+    options.pop("cache_trajectories", True)
+    if request is None:
+        try:
+            request = PlanRequest(**options)
+        except ValidationError:
+            return None
+    elif not isinstance(request, PlanRequest) or options:
+        return None
+    if (
+        request.start_state is not None
+        or request.planning_scene is not None
+        or request.path_constraints is not None
+        or request.pose_link not in (None, pose_link)
+        or request.planning_pipeline
+        not in (None, "ptp", "aps_rrt_star", "aps_rrtc")
+    ):
+        return None
+    goal = request.goal
+    if isinstance(goal, PoseStamped):
+        # Do not reinterpret a target relative to a moving frame after a stop.
+        if goal.header.frame_id not in ("", planning_frame):
+            return None
+    elif not isinstance(goal, (str, RobotState)):
+        return None
+    try:
+        return request.model_copy(deep=True)
+    except TypeError:
+        # A native goal that cannot be copied is not a restart checkpoint.
+        return None
+
+
 def handle_interruptions(coro_fn):
     """Decorator for methods requiring safety-checked robot execution.
 
@@ -244,6 +286,30 @@ def handle_interruptions(coro_fn):
             )
         remaining = max_attempts
         node = self.node if hasattr(self, "_node") else None
+        step = coro_fn.__name__
+        checkpoint = None
+        retry_args = args
+        retry_kwargs = kwargs
+        if (
+            step == "plan_and_move"
+            and getattr(node, "_watchdog_trial", None) is not None
+        ):
+            m = self._manipulator
+            request = _fixed_target_watchdog_request(
+                args,
+                kwargs,
+                planning_frame=m._moveit.planning_frame,
+                pose_link=m.default_pose_link,
+            )
+            if request is not None:
+                checkpoint = self._fixed_target_checkpoint()
+                step = FIXED_TARGET_MOVE
+                retry_args = (request,)
+                retry_kwargs = {
+                    "cache_trajectories": kwargs.get(
+                        "cache_trajectories", True
+                    )
+                }
 
         async def run_dashboard_recovery(recover):
             while True:
@@ -285,7 +351,6 @@ def handle_interruptions(coro_fn):
             await wait_until_safe("before attempting")
             attempt_laser_generation = self._laser_break_generation_value()
             evidence = trial.evidence if trial is not None else None
-            step = coro_fn.__name__
             scope = (
                 node.watchdog_step(self, step)
                 if trial is not None
@@ -359,6 +424,14 @@ def handle_interruptions(coro_fn):
                                         raise RigSafetyError(
                                             "Missing watchdog replan start"
                                         )
+                                    if (
+                                        step == FIXED_TARGET_MOVE
+                                        and self._fixed_target_checkpoint()
+                                        != checkpoint
+                                    ):
+                                        raise RigSafetyError(
+                                            "Fixed-target checkpoint changed during watchdog hold"
+                                        )
                                     self.log(
                                         f"Watchdog trial: replanning {coro_fn.__name__} from measured joints",
                                         severity="WARN",
@@ -367,8 +440,8 @@ def handle_interruptions(coro_fn):
                                     try:
                                         result = await coro_fn(
                                             self,
-                                            *args,
-                                            **kwargs,
+                                            *retry_args,
+                                            **retry_kwargs,
                                             fresh_plan=True,
                                         )
                                     finally:
@@ -802,7 +875,7 @@ class ManipulationContextManager(BaseInterface):
 
     @ensure_context
     @handle_interruptions
-    async def plan_and_move(self, *args, **kwargs) -> None:
+    async def plan_and_move(self, *args, fresh_plan=False, **kwargs) -> None:
         """Plan and execute a motion to the specified goal.
 
         Combines planning and execution in a single call. Uses the
@@ -817,7 +890,30 @@ class ManipulationContextManager(BaseInterface):
             ExecutionError: If trajectory execution fails.
             NotSafeToExecuteError: If safety conditions not met.
         """
+        if fresh_plan:
+            if (
+                watchdog_replan_start.get() is None
+                or len(args) != 1
+                or not isinstance(args[0], PlanRequest)
+            ):
+                raise RigSafetyError(
+                    "Missing measured start or fixed target for recovery"
+                )
+            m = self._manipulator
+            m._validate_manipulation_state()
+            args = (args[0].model_copy(update={"use_cache": False}),)
+            kwargs["cache_trajectories"] = False
         await self._manipulator.plan_and_move(*args, **kwargs)
+
+    def _fixed_target_checkpoint(self):
+        """The same manipulation and presentation scope must survive a stop."""
+        m = self._manipulator
+        return (
+            m.manipulation_state,
+            m.current_manipulation_id,
+            m._get_attached_object_id(),
+            self.presentation_safety_required,
+        )
 
     @ensure_context
     @handle_interruptions
@@ -919,12 +1015,39 @@ class ManipulationContextManager(BaseInterface):
         if getattr(self.node, "_watchdog_trial", None) is not None:
             await self._manipulator.reset_manipulation(
                 reset_to_idle=reset_to_idle,
-                reset_approach=self._reset_approach,
+                reset_sequence=self._reset_during_cleanup,
             )
         else:
             await self._manipulator.reset_manipulation(
                 reset_to_idle=reset_to_idle
             )
+
+    @handle_interruptions
+    async def _reset_during_cleanup(
+        self,
+        object_id: str,
+        cache_trajectories: bool,
+        *,
+        fresh_plan=False,
+    ) -> None:
+        """Recover the reset itself without repeating the outer cleanup."""
+        m = self._manipulator
+        if fresh_plan and (
+            m.manipulation_state is not ManipulationState.PRE_RESET
+            or m._last_pre_reset_state is None
+            or m.current_manipulation_id != object_id
+            or m._get_attached_object_id() != object_id
+        ):
+            raise RigSafetyError(
+                f"Cannot verify interrupted reset checkpoint for {object_id}"
+            )
+        # reset_manipulation already holds the arm's manipulation lock.
+        await m._reset_object_impl(
+            object_id,
+            cache_trajectories=cache_trajectories,
+            fresh_plan=fresh_plan,
+            reset_approach=self._reset_approach,
+        )
 
     @handle_interruptions
     async def _reset_approach(
@@ -1578,10 +1701,10 @@ class Commander(BaseNode):
                         continue
                     paused.append((context, handle))
                     step = trial.steps.get(context)
-                    restartable = (
-                        step in PRESENTATION_STEPS
+                    restartable = step == FIXED_TARGET_MOVE or step in (
+                        PRESENTATION_STEPS
                         if in_presentation
-                        else step in OBJECT_RESET_STEPS
+                        else OBJECT_RESET_STEPS
                     )
                     if handle is None or not restartable:
                         group = context._manipulator.group_name

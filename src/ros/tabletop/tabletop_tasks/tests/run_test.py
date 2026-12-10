@@ -72,6 +72,57 @@ def test_unrecorded_run_does_not_reuse_latest(tmp_path, monkeypatch):
     assert first.startswith("task_") and first != second
 
 
+def test_supervised_watchdog_opt_in_works_for_multiple_task_types(
+    tmp_path, monkeypatch
+):
+    session = tmp_path / "session"
+    session.mkdir()
+    ready = session / "flir_preflight.yaml"
+    ready.touch()
+    monkeypatch.setenv("TABLETOP_WATCHDOG_RECOVERY_TEST", "true")
+    monkeypatch.setenv("TABLETOP_REQUIRE_FLIR_PREFLIGHT", "true")
+
+    async def mocked_gate(_log):
+        return SimpleNamespace(path=ready, require_unchanged=lambda: None)
+
+    monkeypatch.setattr(
+        "tabletop_tasks.run.wait_for_recording_gate", mocked_gate
+    )
+    commander = FakeCommander()
+    events = []
+    commander.arm_watchdog_trial = lambda: events.append("armed")
+
+    class FakeTask:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self):
+            events.append("ran")
+
+    config = tmp_path / "task.yaml"
+    config.write_text(
+        "tasks:\n  - class: OneTask\n    kwargs: {}\n  - class: OtherTask\n    kwargs: {}\n"
+    )
+    with patch(
+        "tabletop_tasks.run.importlib.import_module",
+        return_value=SimpleNamespace(OneTask=FakeTask, OtherTask=FakeTask),
+    ):
+        asyncio.run(run_tasks(commander, str(config)))
+    assert events == ["armed", "ran", "ran"]
+
+
+def test_supervised_watchdog_cannot_start_without_recording(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TABLETOP_WATCHDOG_RECOVERY_TEST", "true")
+    monkeypatch.delenv("TABLETOP_REQUIRE_FLIR_PREFLIGHT", raising=False)
+    commander = FakeCommander()
+    with pytest.raises(ValueError, match="requires a recorded task run"):
+        asyncio.run(run_tasks(commander, _write_config(tmp_path)))
+    assert not commander.sync_calls
+    assert commander.start_state_checks == 0
+
+
 def test_recorded_task_persists_effective_config_and_closeout(
     tmp_path, monkeypatch
 ):

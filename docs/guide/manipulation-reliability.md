@@ -161,16 +161,20 @@ Commander. A stop request is not proof of a physical stop.
 
 ### Opt-in supervised watchdog recovery test
 
-`watchdog_recovery_test:=true` is for a recorded real-rig foraging test with
+`watchdog_recovery_test:=true` is for recorded, supervised real-rig tasks with
 independently verified and approved hardware safeguards on both arms. It
 also requires independent containment of fetch and return motion if the PC,
 Teensy, or their communication fails. It does not change the default. After
 startup, a 300 ms Teensy receipt gap holds new motion and stops active
-presentation trajectories (including approach and departure), standalone
-object resets, and the move to the reset station during between-trial cleanup.
+presentation trajectories (including approach, final positioning, and departure)
+and object resets, including resets during between-trial cleanup.
 An already started, independently contained fetch or return
-outside the presentation gate can finish during a recoverable hold. A gap in
-an unknown active operation, an unconfirmed goal, or a failed watchdog
+outside the presentation gate can finish during a recoverable hold. Shared
+`plan_and_move` calls with a fixed target can replan if the manipulation state,
+modeled attachment, and presentation gate still match the original command.
+Timed or preplanned paths, relative targets, and interrupted contacts without a
+verified checkpoint do not use this fallback. A gap during an unsupported
+operation, an unconfirmed goal, or a failed watchdog
 recovery instead requests a stop on both arms, blocks new motion, and keeps
 the recorder open until the operator ends the session.
 Independent faults such as a real UR safety stop still take the normal fatal
@@ -190,14 +194,12 @@ interval start. Only stopped arms with a supported interrupted step can replay t
 External Control program. Recovery never unlocks or resets UR safety, and an
 unaffected arm's program is not stopped or replayed. The interrupted step replans
 with the cache disabled and verifies the new trajectory starts at the
-measured joint positions. For an interruption on the way to the reset station
-during cleanup, the code rechecks the attachment in the planning scene,
-replans to the normal reset start, and runs the full reset before continuing
-cleanup. It does not replay the trial. That checkpoint does not cover motion
-in contact with the reset fixture. A standalone reset interrupted after
-reaching its start replans back to its saved start before executing the full
-reset. The 300 ms receipt deadline stays active for the
-opt-in session. Each later hold must independently verify standstill and a
+measured joint positions. A cleanup reset interrupted on its way to the
+fixture replans to the reset start. If the reset itself was interrupted,
+recovery requires the same planning-scene attachment and its saved reset-start
+checkpoint. It replans to that checkpoint and runs the full reset before
+continuing cleanup. It does not replay the trial. The 300 ms receipt deadline
+stays active for the opt-in session. Each later hold must independently verify standstill and a
 new one-second clear interval; the separate 100 ms freshness check for
 recovery evidence is unchanged.
 Use the physical stop controls if needed. Ctrl-C and the dashboard Stop
