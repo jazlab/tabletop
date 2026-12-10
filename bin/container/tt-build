@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 # Build TableTop components (runs in container)
-# Usage: tt-build <colcon|microros|foxglove> [component options...]
+# Usage: tt-build <colcon|microros> [component options...]
 # Runs on: container
 # Environment: TABLETOP_DIR, COLCON_WS, UV_PROJECT_ENVIRONMENT
 # Logic: Dispatches on a required positional `component` argument to a dedicated
 #        build function. `colcon` builds the ROS 2 workspace, `microros` builds/
-#        uploads the Teensy firmware via PlatformIO, and `foxglove`
-#        packages the Foxglove MoveIt message converter plugin (.foxe ->
-#        $TABLETOP_DIR by default, or the -o/--output path).
+#        uploads the Teensy firmware via PlatformIO.
 
 set -eo pipefail
 
@@ -22,7 +20,6 @@ Usage: $0 <component> [options...]
 Components:
   colcon     Build the ROS 2 workspace with colcon
   microros   Build/upload the Teensy micro-controller firmware (PlatformIO)
-  foxglove   Package the Foxglove MoveIt message converter plugin (.foxe -> \$TABLETOP_DIR)
 
 colcon options:
   --build-debug          Build with debug symbols (default: release)
@@ -41,11 +38,7 @@ microros options:
   --clean                Clean the micro-ROS build directory first
   --no-upload            Build only (no upload)
   --compiledb            Generate compile_commands.json for IDE integration
-
-foxglove options:
-  -o, --output <path>    Where to write the packaged .foxe (default: \$TABLETOP_DIR).
-                         A directory receives the plugin under its packaged name;
-                         a path ending in .foxe renames it.
+  --button-pin <pin>     Enable a temporary response input on this pin
 EOF
 }
 
@@ -175,9 +168,13 @@ build_colcon() {
         tt-clean --tabletop-colcon
     fi
 
-    # Install python dependencies with uv (respects UV_EXTRA from environment)
+    # Install Python dependencies with uv. Default to CPU PyTorch if the
+    # environment was not generated yet; CUDA/cuDNN requires explicit opt-in.
     print_status "Installing python dependencies with uv"
-    uv sync $UV_EXTRA
+    local uv_extra="${UV_EXTRA:---extra cpu}"
+    local uv_extra_args=()
+    read -r -a uv_extra_args <<< "$uv_extra"
+    uv sync "${uv_extra_args[@]}"
     source "$TABLETOP_DIR/$UV_PROJECT_ENVIRONMENT/bin/activate"
 
     # Build ROS 2 packages with colcon
@@ -244,6 +241,7 @@ build_microros() {
     local target_arg="--target upload"
     local retries=2
     local clean=
+    local button_pin=
     local project_dirs=(
         "$TABLETOP_DIR/src/microros/tabletop_teensy"
     )
@@ -261,6 +259,15 @@ build_microros() {
                 # Generate compile_commands.json for IDE integration; 1 retry
                 target_arg="--target compiledb"
                 retries=1
+                ;;
+            --button-pin)
+                if [[ $# -le 1 || ! $2 =~ ^[0-9]+$ ]]; then
+                    print_error "--button-pin requires a non-negative integer"
+                    print_usage
+                    exit 1
+                fi
+                button_pin=$2
+                shift
                 ;;
             -h|--help)
                 print_usage
@@ -287,9 +294,27 @@ build_microros() {
         fi
 
         print_status "Building MicroROS at $project_dir"
+        if [[ -n $button_pin ]]; then
+            print_status "Using temporary button input pin $button_pin"
+            if [[ $button_pin == 36 ]]; then
+                print_warning "Pin 36 normally carries left-arm lock feedback; this temporary firmware forces that feedback to unlocked"
+            elif [[ $button_pin == 39 ]]; then
+                print_warning "Pin 39 normally carries right-arm lock feedback; this temporary firmware forces that feedback to unlocked"
+            fi
+        fi
+
+        run_microros_build() {
+            if [[ -n $button_pin ]]; then
+                PLATFORMIO_BUILD_FLAGS="-DBUTTON_STATE_PIN=$button_pin" \
+                    pio run $target_arg
+            else
+                pio run $target_arg
+            fi
+        }
+
         local i=0
         # Retry loop: attempt build/upload up to $retries times on failure
-        while (( i < retries )) && ! pio run $target_arg; do
+        while (( i < retries )) && ! run_microros_build; do
             (( i+=1 ))
             if (( i >= retries )); then
                 print_error "Build failed $i times, aborting"
@@ -307,73 +332,6 @@ build_microros() {
     done
 }
 
-# === foxglove: package the MoveIt message converter plugin =================
-build_foxglove() {
-    # Default: write the .foxe to $TABLETOP_DIR. -o/--output overrides this with
-    # either a directory (plugin keeps its packaged name) or a path ending in
-    # .foxe (plugin is renamed to that filename).
-    local output="$TABLETOP_DIR"
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            -o|--output)
-                if [[ $# -le 1 || $2 == -* ]]; then
-                    print_error "No path provided with -o|--output"
-                    print_usage
-                    exit 1
-                fi
-                output=$2
-                shift
-                ;;
-            -h|--help)
-                print_usage
-                exit 0
-                ;;
-            *)
-                print_error "Error: Unknown argument '$1'"
-                print_usage
-                exit 1
-                ;;
-        esac
-        shift
-    done
-
-    # Resolve the requested output into a destination directory and (optionally)
-    # an explicit filename.
-    local dest_dir dest_name=
-    if [[ "$output" == *.foxe ]]; then
-        dest_dir=$(dirname "$output")
-        dest_name=$(basename "$output")
-    else
-        dest_dir="$output"
-    fi
-    mkdir -p "$dest_dir"
-    # Resolve to an absolute path now, before we cd into the module directory, so
-    # a relative -o path stays relative to the caller's directory.
-    dest_dir=$(cd "$dest_dir" && pwd)
-
-    local module_dir="$TABLETOP_DIR/src/foxglove_moveit_msg_converter"
-    builtin cd "$module_dir"
-    npm install
-    npm run package
-
-    # `foxglove-extension package` emits a <publisher>.<name>-<version>.foxe in
-    # the module directory. Move the freshly packaged plugin to the destination
-    # so it is easy to find and install into the Foxglove app (see docs/usage).
-    local foxe moved=false dest
-    shopt -s nullglob
-    for foxe in "$module_dir"/*.foxe; do
-        dest="$dest_dir/${dest_name:-$(basename "$foxe")}"
-        mv -f "$foxe" "$dest"
-        print_status "Packaged Foxglove plugin -> $dest"
-        moved=true
-    done
-    shopt -u nullglob
-
-    if [[ "$moved" != true ]]; then
-        print_error "Foxglove packaging produced no .foxe file"
-        exit 1
-    fi
-}
 
 # === dispatch on the required positional component =========================
 if [[ $# -lt 1 ]]; then
@@ -390,9 +348,6 @@ case $component in
         ;;
     microros)
         build_microros "$@"
-        ;;
-    foxglove)
-        build_foxglove "$@"
         ;;
     -h|--help)
         print_usage

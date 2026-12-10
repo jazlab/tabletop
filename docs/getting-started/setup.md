@@ -14,6 +14,7 @@ walkthrough (the TableTop network, URCaps, remote control), see
 | [uv](https://docs.astral.sh/uv/) | host Python env + `tt-env-gen` | official docs |
 | [git-lfs](https://git-lfs.com/) | large file assets stored in the repo | `sudo apt install git-lfs` (Ubuntu) or `brew install git-lfs` (macOS), then `git lfs install` |
 | [jq](https://jqlang.github.io/jq/) | some `tt-*` shell scripts | `sudo apt install jq` (Ubuntu) or `brew install jq` (macOS) |
+| OpenSSL, xauth, and iproute2 | automatic noVNC password, TLS certificate, and X11-cookie setup | `sudo apt install openssl xauth iproute2` (Ubuntu) |
 | [VS Code](https://code.visualstudio.com/) | Dev Container development | optional |
 | [NVIDIA driver](https://www.nvidia.com/en-us/drivers/) | GPU in containers | optional; install the driver for your distro + GPU per your vendor/distro instructions |
 | [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) | GPU in containers | optional; needs the NVIDIA driver above, **and** `COMMANDER_RUNTIME=nvidia` in your `.env` — see [GPU](#gpu-nvidia-container-runtime) |
@@ -85,8 +86,8 @@ uv sync            # or: uv sync --extra cu130
 # 4. Generate the .env file (detects FLIR cameras / PulseAudio)
 tt-env-gen
 
-# 5. Edit .env to fill in your personal preferences (e.g. noVNC / Foxglove
-#    ports) and your hardware: TEENSY_DEV, and COMMANDER_RUNTIME=nvidia if you
+# 5. Edit .env to fill in your personal preferences (e.g. noVNC
+#    port) and your hardware: TEENSY_DEV, and COMMANDER_RUNTIME=nvidia if you
 #    want the containers to have GPU access (see "GPU" below — it defaults to
 #    runc and is NOT auto-detected).
 nano .env          # or whatever editor you prefer
@@ -103,8 +104,8 @@ tt-compose --profile='*' pull
 # 7. Build the ROS 2 workspace inside the builder container. Use `--all` the
 #    first time so the external modules (moveit2, etc.) are built too; after
 #    that, `tt-build colcon` (without `--all`) rebuilds just the tabletop
-#    packages. Build the Foxglove plugin and firmware separately when you need
-#    them (see Usage).
+#    packages. Build the Teensy firmware separately when you need
+#    it (see Usage).
 tt-build colcon --all
 ```
 

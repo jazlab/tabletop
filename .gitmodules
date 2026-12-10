@@ -30,9 +30,6 @@
     path = src/ros/modules/flir_camera_driver
     url = https://github.com/jazlab/flir_camera_driver.git
     branch = codex/rig-reliability-v2
-[submodule "foxglove_moveit_msg_converter"]
-	path = src/foxglove_moveit_msg_converter
-	url = https://github.com/valmikikothare/foxglove_moveit_msg_converter.git
 [submodule "image_transport_plugins"]
 	path = src/ros/modules/image_transport_plugins
 	url = https://github.com/valmikikothare/image_transport_plugins.git
