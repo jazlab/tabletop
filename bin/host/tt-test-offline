@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Run this checkout's project tests without the live ROS graph, hardware or NAS.
+set -euo pipefail
+if [[ ${1:-} == --help ]]; then
+    echo "Usage: tt-test-offline [pytest arguments or paths]"
+    echo "TABLETOP_TEST_DEPS can point to a previously built checkout (same dependency revisions)."
+    exit 0
+fi
+repo=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../.." && pwd)
+deps=$(realpath "${TABLETOP_TEST_DEPS:-$repo}")
+for path in install/setup.bash build .venv.container/bin/python src/ros/modules; do
+    if [[ ! -e "$deps/$path" ]]; then
+        echo "Missing $deps/$path; use the matching built checkout for TABLETOP_TEST_DEPS." >&2
+        exit 2
+    fi
+done
+if [[ $# == 0 ]]; then
+    for suite in tests src/ros/tabletop/tabletop_rig/tests src/ros/tabletop/tabletop_tasks/tests src/ros/tabletop/tabletop_unbag/test; do
+        if [[ -d "$repo/$suite" ]]; then set -- "$@" "$suite"; fi
+    done
+fi
+# The installed ROS overlay uses absolute /tabletop symlinks. Resolve those
+# against review sources, using only prebuilt dependencies from the rig.
+mounts=()
+bind_ro() { mounts+=(--mount "type=bind,src=$1,dst=$2,readonly"); }
+for path in src tests bin docker share setup.bash pyproject.toml compose.yaml .env.example; do
+    bind_ro "$repo/$path" "/review/$path"
+done
+for path in install build .venv.container src/ros/modules; do
+    bind_ro "$deps/$path" "/tabletop/$path"
+done
+bind_ro "$repo/src/ros/tabletop" /tabletop/src/ros/tabletop
+bind_ro "$repo/src/tabletop_py" /tabletop/src/tabletop_py
+bind_ro "$deps/src/ros/modules" /review/src/ros/modules
+exec docker run --rm --pull never --network none --cpus 1 --memory 4g \
+    --cap-drop ALL --security-opt no-new-privileges --read-only \
+    --tmpfs /tmp:exec,size=500m -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+    -e PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 \
+    -e ROS_HOME=/tmp/ros -e ROS_LOG_DIR=/tmp/roslogs -e ROS_DOMAIN_ID=72 \
+    -e ROS_BAG_DIR=/tmp/bags -e TABLETOP_CACHE_DIR=/tmp/tabletop-cache -e TABLETOP_DIR=/review \
+    "${mounts[@]}" -w /review --entrypoint /bin/bash jazlabtabletop/ros-base -ec '
+        source /opt/ros/jazzy/setup.bash
+        source /tabletop/install/setup.bash
+        export PATH=/tabletop/.venv.container/bin:$PATH
+        export PYTHONPATH=/review/src:/review/src/ros/tabletop/tabletop_rig:/review/src/ros/tabletop/tabletop_tasks:${PYTHONPATH:-}
+        exec /tabletop/.venv.container/bin/python -m pytest -p no:cacheprovider -q "$@"
+    ' tt-test-offline "$@"

@@ -11,9 +11,18 @@ __pycache__/
 
 # Temporary files
 *.tmp
+*.orig
+*.before_*
+
+# Local session analysis products
+/analysis/
+/output/
 
 # .env file
 .env
+
+# Locally generated noVNC credentials and TLS private keys
+.novnc/
 
 # Build artifacts
 /build/
@@ -44,7 +53,7 @@ flic.db
 *.mp4
 *.gif
 
-# Foxglove extension
+# Legacy Foxglove build artifacts
 *.foxe
 
 # Bags
