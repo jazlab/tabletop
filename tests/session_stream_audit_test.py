@@ -30,8 +30,14 @@ def test_missing_terminal_outcome_does_not_certify_closeout(tmp_path):
     path.write_text(
         "header.stamp.sec,header.stamp.nanosec,event_type\n1,0,1\n2,0,2\n"
     )
-    assert audit_export_streams(tmp_path, {})["task_boundaries"]["status"] == "unverified"
+    assert (
+        audit_export_streams(tmp_path, {})["task_boundaries"]["status"]
+        == "unverified"
+    )
     path.write_text(
         "header.stamp.sec,header.stamp.nanosec,event_type\n1,0,1\n1,999,16\n2,0,2\n"
     )
-    assert audit_export_streams(tmp_path, {})["task_boundaries"]["status"] == "checked"
+    assert (
+        audit_export_streams(tmp_path, {})["task_boundaries"]["status"]
+        == "checked"
+    )

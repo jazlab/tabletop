@@ -12,11 +12,14 @@ from launch.utilities import perform_substitutions
 def flir_launch(monkeypatch):
     package = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location(
-        "flir_encoder_launch_fixture", package / "launch/flir_synchronized.launch.py"
+        "flir_encoder_launch_fixture",
+        package / "launch/flir_synchronized.launch.py",
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module, "get_package_share_directory", lambda name: str(package))
+    monkeypatch.setattr(
+        module, "get_package_share_directory", lambda name: str(package)
+    )
     monkeypatch.setattr(module, "make_tf_publisher", lambda **_: None)
     monkeypatch.setattr(module, "Node", lambda **kwargs: kwargs)
     return module
@@ -39,19 +42,30 @@ def _context(module, monkeypatch, reuse, workers):
 
 
 @pytest.mark.parametrize(
-    "reuse,workers,expected", [(None, "0", False), ("1", "0", True), ("0", "8", False)]
+    "reuse,workers,expected",
+    [(None, "0", False), ("1", "0", True), ("0", "8", False)],
 )
-def test_launch_passes_selected_encoder(flir_launch, monkeypatch, reuse, workers, expected):
-    actions = flir_launch.launch_setup(_context(flir_launch, monkeypatch, reuse, workers))
+def test_launch_passes_selected_encoder(
+    flir_launch, monkeypatch, reuse, workers, expected
+):
+    actions = flir_launch.launch_setup(
+        _context(flir_launch, monkeypatch, reuse, workers)
+    )
     (driver,) = (node for node in actions if isinstance(node, dict))
     (params,) = driver["parameters"]
     assert params["archive_reuse_jpeg"] is expected
     assert params["archive_workers"] == int(workers)
-    assert {params[f"{cam}.archive_jpeg_quality"] for cam in params["cameras"]} == {80}
-    assert {params[f"{cam}.buffer_queue_size"] for cam in params["cameras"]} == {10}
+    assert {
+        params[f"{cam}.archive_jpeg_quality"] for cam in params["cameras"]
+    } == {80}
+    assert {
+        params[f"{cam}.buffer_queue_size"] for cam in params["cameras"]
+    } == {10}
 
 
-def test_launch_rejects_reusable_codec_with_shared_workers(flir_launch, monkeypatch):
+def test_launch_rejects_reusable_codec_with_shared_workers(
+    flir_launch, monkeypatch
+):
     context = _context(flir_launch, monkeypatch, "1", "8")
     with pytest.raises(ValueError, match="requires archive_workers=0"):
         flir_launch.launch_setup(context)

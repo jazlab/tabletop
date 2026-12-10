@@ -105,9 +105,7 @@ def test_one_sweep_to_same_static_block(monkeypatch, preset, event):
         reveal_smartglass=AsyncMock(),
         smooth_pursuit_and_reward=pursue,
     )
-    task = smooth_pursuit.SmoothPursuitTask(
-        commander, **kwargs(preset)
-    )
+    task = smooth_pursuit.SmoothPursuitTask(commander, **kwargs(preset))
     task.log = MagicMock()
     start = smooth_pursuit.pose_stamped_msg(
         frame_id="world", position=[0.9525, 0.6, 0.53]

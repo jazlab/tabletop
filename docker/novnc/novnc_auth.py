@@ -17,7 +17,9 @@ class CredentialsFileAuth(BasicHTTPAuth):
             raise ValueError("Expected username:password in credentials file")
         username, password = credentials.split(":", 1)
         if not username or not password:
-            raise ValueError("noVNC username and password must both be non-empty")
+            raise ValueError(
+                "noVNC username and password must both be non-empty"
+            )
         self._credentials = credentials
         super().__init__(src=credentials)
 

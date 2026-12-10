@@ -105,7 +105,9 @@ def motion_bounds(tcp, wait, first_hold):
 def raster_motion_bounds(log, tcp, wait, first_hold):
     """Use explicit events for the open raster, which does not return to its start."""
     edges = {"RASTER_START": [], "RASTER_END": []}
-    for sec, ns, msg in log[["stamp.sec", "stamp.nanosec", "msg"]].itertuples(index=False, name=None):
+    for sec, ns, msg in log[["stamp.sec", "stamp.nanosec", "msg"]].itertuples(
+        index=False, name=None
+    ):
         if isinstance(msg, str) and msg in edges:
             edges[msg].append(int(sec) * 10**9 + int(ns))
     if not any(edges.values()):
@@ -113,8 +115,12 @@ def raster_motion_bounds(log, tcp, wait, first_hold):
     if any(len(values) != 1 for values in edges.values()):
         raise ValueError("expected one complete RASTER_START/RASTER_END pair")
     start, end = edges["RASTER_START"][0], edges["RASTER_END"][0]
-    if not (wait < start < end < first_hold and 90 < (end - start) * 1e-9 < 450):
-        raise ValueError("raster motion events are out of order or outside the expected duration")
+    if not (
+        wait < start < end < first_hold and 90 < (end - start) * 1e-9 < 450
+    ):
+        raise ValueError(
+            "raster motion events are out of order or outside the expected duration"
+        )
     wrist = _stamp_ns(tcp)
     if not len(wrist) or wrist[0] > start or wrist[-1] < end:
         raise ValueError("wrist data do not cover the raster motion events")
@@ -159,23 +165,37 @@ def prepare(directory, offset=None):
         usecols=["stamp.sec", "stamp.nanosec", "msg"],
     )
     wait, holds = timeline(log)
-    records = {s.removeprefix("PURSUIT_GEOMETRY ") for s in log.msg.dropna()
-               if s.startswith("PURSUIT_GEOMETRY ")}
+    records = {
+        s.removeprefix("PURSUIT_GEOMETRY ")
+        for s in log.msg.dropna()
+        if s.startswith("PURSUIT_GEOMETRY ")
+    }
     if len(records) > 1:
         raise ValueError("Conflicting pursuit geometry records")
     geometry = json.loads(records.pop()) if records else {}
-    if geometry and (geometry["offset_frame"] != "optitrack" or not
-            np.allclose(geometry["world_from_optitrack_translation_m"], _OPTITRACK_IN_WORLD)
-            or not np.allclose(geometry["world_from_optitrack_rpy_rad"],
-                               _WORLD_FROM_OPTITRACK.as_euler("xyz"))):
+    if geometry and (
+        geometry["offset_frame"] != "optitrack"
+        or not np.allclose(
+            geometry["world_from_optitrack_translation_m"], _OPTITRACK_IN_WORLD
+        )
+        or not np.allclose(
+            geometry["world_from_optitrack_rpy_rad"],
+            _WORLD_FROM_OPTITRACK.as_euler("xyz"),
+        )
+    ):
         raise ValueError("Recorded transform differs from alignment geometry")
-    offset = np.asarray(offset if offset is not None else geometry.get("marker_to_led_m", DEFAULT_OFFSET), dtype=float)
+    offset = np.asarray(
+        offset
+        if offset is not None
+        else geometry.get("marker_to_led_m", DEFAULT_OFFSET),
+        dtype=float,
+    )
     if offset.shape != (3,) or not np.isfinite(offset).all():
         raise ValueError("marker-to-LED offset must be three finite meters")
     tcp = sorted_csv("right_tcp_pose_broadcaster_pose.csv")
-    start, end = raster_motion_bounds(log, tcp, wait, holds[1]["START"]) or motion_bounds(
-        tcp, wait, holds[1]["START"]
-    )
+    start, end = raster_motion_bounds(
+        log, tcp, wait, holds[1]["START"]
+    ) or motion_bounds(tcp, wait, holds[1]["START"])
     duration = (end - start) * 1e-9
     marks = sorted_csv("markers.csv")
     eye = eyelink_array_to_samples(
@@ -196,7 +216,10 @@ def prepare(directory, offset=None):
     # The marker labels are measured, not the commanded static positions.
     provenance = {}
     measured = (
-        select_target_marker(marks, tcp, fit_window_ns=(start, end), provenance=provenance) + offset
+        select_target_marker(
+            marks, tcp, fit_window_ns=(start, end), provenance=provenance
+        )
+        + offset
     )
     target = (
         _WORLD_FROM_OPTITRACK.apply(measured) + _OPTITRACK_IN_WORLD

@@ -140,10 +140,12 @@ def launch_setup(context, *args, **kwargs):
     use_sim_time = (
         LaunchConfiguration("use_sim_time").perform(context).lower() == "true"
     )
-    archive_workers = int(LaunchConfiguration("archive_workers").perform(context))
-    archive_reuse_jpeg = LaunchConfiguration("archive_reuse_jpeg").perform(context) in (
-        "1", "true"
+    archive_workers = int(
+        LaunchConfiguration("archive_workers").perform(context)
     )
+    archive_reuse_jpeg = LaunchConfiguration("archive_reuse_jpeg").perform(
+        context
+    ) in ("1", "true")
     if archive_reuse_jpeg and archive_workers:
         raise ValueError("archive_reuse_jpeg requires archive_workers=0")
 

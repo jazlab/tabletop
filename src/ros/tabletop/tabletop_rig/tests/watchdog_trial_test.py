@@ -79,14 +79,18 @@ def test_independent_monitor_watches_again_after_trial_rearm():
         return None if len(failures) == 1 else object()
 
     node = NS(_sensor_deadline=deadline, _handle_sensor_gap=handle)
-    monitor = threading.Thread(target=module.Commander._watch_sensor_stream, args=(node,))
+    monitor = threading.Thread(
+        target=module.Commander._watch_sensor_stream, args=(node,)
+    )
     monitor.start()
     try:
         assert first.wait(2)
         assert not second.wait(0.05)  # No busy loop on the same latch.
         deadline.received()
         deadline.finish_trial_hold()
-        assert not second.wait(0.16)  # The stricter normal limit did not return.
+        assert not second.wait(
+            0.16
+        )  # The stricter normal limit did not return.
         assert second.wait(2)  # No packet callback was needed to detect it.
         assert len(failures) == 2
         assert failures[0] is not failures[1]
@@ -193,8 +197,10 @@ def commander_fixture(monkeypatch):
     node._watchdog_trial = WatchdogTrial()
     node._active_trial_details = {}
     node.publish_task_detail = lambda *args, **kwargs: None
+
     async def existing_reference_sync():
         pass
+
     node._ensure_watchdog_sync = existing_reference_sync
     node._teensy = NS(safe_to_execute=True)
     events = []
@@ -228,13 +234,17 @@ async def test_watchdog_missing_reference_pulse_must_be_observed(monkeypatch):
     details = []
     node.publish_task_detail = lambda kind, **fields: details.append(kind)
     calls = []
+
     async def set_pulses(*, enable):
         calls.append(enable)
+
     node.set_sync_pulses = set_pulses
     pending = asyncio.create_task(module.Commander._ensure_watchdog_sync(node))
     await asyncio.sleep(0.04)
     assert calls == [True]
-    assert not pending.done()  # Service acknowledgment is not a physical pulse.
+    assert (
+        not pending.done()
+    )  # Service acknowledgment is not a physical pulse.
     node._last_sync_on_ns = 10_100_000_000
     await asyncio.wait_for(pending, timeout=1)
     assert details == ["watchdog_sync_gap", "watchdog_sync_restored"]
@@ -306,8 +316,14 @@ async def test_actual_hold_and_replay_guard(monkeypatch, case):
 
 
 @pytest.mark.parametrize(
-    "failure", ["unknown_goal", "unapproved_step", "unapproved_after_recovery",
-                "reset_contact", "approach_in_presentation"]
+    "failure",
+    [
+        "unknown_goal",
+        "unapproved_step",
+        "unapproved_after_recovery",
+        "reset_contact",
+        "approach_in_presentation",
+    ],
 )
 @run
 async def test_unsupported_pause_stops_both_without_replay(
@@ -327,7 +343,9 @@ async def test_unsupported_pause_stops_both_without_replay(
             node._watchdog_trial.steps[right] = "_reset_approach"
         if failure == "unapproved_after_recovery":
             node._watchdog_trial.evidence = StandstillEvidence()
-            node._watchdog_trial.measured_start = {"left_shoulder_pan_joint": 0.5}
+            node._watchdog_trial.measured_start = {
+                "left_shoulder_pan_joint": 0.5
+            }
     assert node._handle_sensor_gap("timed out") is None
     assert events == [
         ("cancel", "left"),
@@ -378,7 +396,9 @@ async def test_stale_notification_cannot_take_over_new_outage(monkeypatch):
 
 
 @run
-async def test_second_hold_requires_new_standstill_and_clear_evidence(monkeypatch):
+async def test_second_hold_requires_new_standstill_and_clear_evidence(
+    monkeypatch,
+):
     node, clock, events, left, right = commander_fixture(monkeypatch)
     trial = node._watchdog_trial
     previous = None
@@ -413,7 +433,10 @@ async def test_second_hold_requires_new_standstill_and_clear_evidence(monkeypatc
         await asyncio.wait_for(trial.job, 2)
         assert not trial.held
         assert events[before:] == [
-            ("cancel", "left"), ("stop", "left"), ("play", "left"), ("rearm", ""),
+            ("cancel", "left"),
+            ("stop", "left"),
+            ("play", "left"),
+            ("rearm", ""),
         ]
         previous = evidence
 
@@ -422,7 +445,9 @@ async def test_second_hold_requires_new_standstill_and_clear_evidence(monkeypatc
 @pytest.mark.parametrize("step", ["present_object", "reset_object"])
 @run
 async def test_interrupted_step_retries_same_object_with_measured_start(
-    monkeypatch, stops, step,
+    monkeypatch,
+    stops,
+    step,
 ):
     node, _, _, ctx, _ = commander_fixture(monkeypatch)
     trial = node._watchdog_trial
@@ -545,7 +570,9 @@ async def test_watchdog_pregate_defers_dashboard_recovery(monkeypatch):
 
 @pytest.mark.parametrize("allow_contact", [False, True])
 @run
-async def test_mid_reset_replans_to_saved_start_before_full_reset(allow_contact):
+async def test_mid_reset_replans_to_saved_start_before_full_reset(
+    allow_contact,
+):
     checkpoint = object()
     measured = {"left_shoulder_pan_joint": 0.5}
     calls = []
@@ -559,12 +586,18 @@ async def test_mid_reset_replans_to_saved_start_before_full_reset(allow_contact)
         _last_pre_reset_state=checkpoint,
         _validate_target_object=lambda *args, **kwargs: None,
         _get_reset_config=lambda _: NS(
-            object_allowed_collision_ids=["fixture"] if allow_contact else None,
+            object_allowed_collision_ids=["fixture"]
+            if allow_contact
+            else None,
             additional_allowed_collisions=None,
             reset_request=reset_request,
         ),
-        _moveit=NS(allow_collision=lambda *args: [("object", "fixture")],
-                   disallow_collision=lambda *args: calls.append("restore collisions")),
+        _moveit=NS(
+            allow_collision=lambda *args: [("object", "fixture")],
+            disallow_collision=lambda *args: calls.append(
+                "restore collisions"
+            ),
+        ),
         log=lambda *args, **kwargs: None,
         plan_and_execute=plan_and_execute,
     )
@@ -576,10 +609,16 @@ async def test_mid_reset_replans_to_saved_start_before_full_reset(allow_contact)
         assert watchdog_replan_start.get() is measured
     finally:
         watchdog_replan_start.reset(token)
-    assert calls[0] == (None, {
-        "goal": checkpoint, "use_cache": False, "cache_trajectories": False,
-        **({"planning_pipeline": "linear"} if allow_contact else {}),
-    }, measured)
+    assert calls[0] == (
+        None,
+        {
+            "goal": checkpoint,
+            "use_cache": False,
+            "cache_trajectories": False,
+            **({"planning_pipeline": "linear"} if allow_contact else {}),
+        },
+        measured,
+    )
     request, kwargs, start = calls[1]
     assert request.waypoints == reset_request.waypoints
     assert not request.use_cache and reset_request.use_cache
@@ -589,10 +628,13 @@ async def test_mid_reset_replans_to_saved_start_before_full_reset(allow_contact)
     assert manipulator._manipulation_state is ManipulationState.RESETTED
 
 
-@pytest.mark.parametrize("outcome", ["success", "attachment_changed", "no_path"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "attachment_changed", "no_path"]
+)
 @run
 async def test_cleanup_reset_approach_recovers_without_replaying_cleanup(
-    monkeypatch, outcome,
+    monkeypatch,
+    outcome,
 ):
     node, clock, events, left, right = commander_fixture(monkeypatch)
     trial = node._watchdog_trial
@@ -630,7 +672,9 @@ async def test_cleanup_reset_approach_recovers_without_replaying_cleanup(
     checkpoint = object()
     plans = []
 
-    async def plan_and_execute(request=None, *, goal=None, cache_trajectories=False, **kwargs):
+    async def plan_and_execute(
+        request=None, *, goal=None, cache_trajectories=False, **kwargs
+    ):
         plans.append((goal, kwargs, watchdog_replan_start.get()))
         if len(plans) == 1:
             assert trial.steps[ctx] == "_reset_approach"
@@ -638,11 +682,15 @@ async def test_cleanup_reset_approach_recovers_without_replaying_cleanup(
             right.goal = NS(status=GoalStatus.STATUS_EXECUTING)
             approach_active.set()
             await cancel_acknowledged.wait()
-            raise ExecutionStoppedError("cancelled", group_name=right.group_name)
+            raise ExecutionStoppedError(
+                "cancelled", group_name=right.group_name
+            )
         if goal == "reset-start":
             assert trial.steps[ctx] == "_reset_approach"
             if outcome == "no_path":
-                raise PlanningError("no valid path", group_name=right.group_name)
+                raise PlanningError(
+                    "no valid path", group_name=right.group_name
+                )
         else:
             assert trial.steps[ctx] == "reset_manipulation"
             assert m._manipulation_state is ManipulationState.PRE_RESET
@@ -665,10 +713,14 @@ async def test_cleanup_reset_approach_recovers_without_replaying_cleanup(
         _manipulation_lock=asyncio.Lock(),
         _validate_manipulation_state=lambda: None,
         _validate_target_object=lambda *args, **kwargs: None,
-        _get_attached_object_id=lambda: None if outcome == "attachment_changed" else held_object,
+        _get_attached_object_id=lambda: None
+        if outcome == "attachment_changed"
+        else held_object,
         _get_reset_config=lambda _: NS(
-            start_goal="reset-start", reset_request=reset_request,
-            object_allowed_collision_ids=None, additional_allowed_collisions=None,
+            start_goal="reset-start",
+            reset_request=reset_request,
+            object_allowed_collision_ids=None,
+            additional_allowed_collisions=None,
         ),
         _moveit=NS(get_current_state=lambda: checkpoint),
         _return_object_impl=return_object,
@@ -677,9 +729,15 @@ async def test_cleanup_reset_approach_recovers_without_replaying_cleanup(
         stop_execution=right.stop_execution,
         log=ctx.log,
     )
-    for method in ("reset_manipulation", "_reset_manipulation_impl", "_reset_object_impl",
-                   "_plan_reset_approach"):
-        setattr(m, method, getattr(ObjectManipulationInterface, method).__get__(m))
+    for method in (
+        "reset_manipulation",
+        "_reset_manipulation_impl",
+        "_reset_object_impl",
+        "_plan_reset_approach",
+    ):
+        setattr(
+            m, method, getattr(ObjectManipulationInterface, method).__get__(m)
+        )
     ctx._manipulator = m
     node._manipulation_contexts["right"] = ctx
     pending = asyncio.create_task(ctx.reset_manipulation())
@@ -713,7 +771,11 @@ async def test_cleanup_reset_approach_recovers_without_replaying_cleanup(
                 ("reset-start", {"use_cache": False}, trial.measured_start),
                 (None, {}, None),
             ]
-            assert events[-3:] == [("play", "right"), ("rearm", ""), ("return", held_object)]
+            assert events[-3:] == [
+                ("play", "right"),
+                ("rearm", ""),
+                ("return", held_object),
+            ]
             assert not trial.steps
         else:
             for _ in range(30):
@@ -721,8 +783,11 @@ async def test_cleanup_reset_approach_recovers_without_replaying_cleanup(
                     break
                 await asyncio.sleep(0.02)
             assert trial.held and trial.restart_blocked
-            assert ("verify reset approach checkpoint" if outcome == "attachment_changed"
-                    else "no valid path") in trial.restart_blocked
+            assert (
+                "verify reset approach checkpoint"
+                if outcome == "attachment_changed"
+                else "no valid path"
+            ) in trial.restart_blocked
             assert len(plans) == (1 if outcome == "attachment_changed" else 2)
             assert not any(event[0] == "return" for event in events)
             assert not pending.done()
@@ -737,13 +802,17 @@ async def test_cleanup_reset_approach_recovers_without_replaying_cleanup(
 @pytest.mark.parametrize("presentation_active", [True, False])
 @run
 async def test_contained_storage_finishes_without_cancellation_or_replay(
-    monkeypatch, presentation_active,
+    monkeypatch,
+    presentation_active,
 ):
     node, clock, events, left, right = commander_fixture(monkeypatch)
     trial = node._watchdog_trial
     stream = NS(failure=None)
     node._sensor_deadline.failure = lambda: stream.failure
-    node._sensor_deadline.dispatch_status = lambda: (stream.failure, stream.failure is None)
+    node._sensor_deadline.dispatch_status = lambda: (
+        stream.failure,
+        stream.failure is None,
+    )
 
     def rearm():
         stream.failure = None
@@ -785,7 +854,11 @@ async def test_contained_storage_finishes_without_cancellation_or_replay(
             with node.guard_robot_dispatch(trajectory_group=left.group_name):
                 pytest.fail("new presentation trajectory was admitted")
         assert trial.held
-        assert events == ([("cancel", "left"), ("stop", "left")] if presentation_active else [])
+        assert events == (
+            [("cancel", "left"), ("stop", "left")]
+            if presentation_active
+            else []
+        )
         if presentation_active:
             left.goal.status = GoalStatus.STATUS_CANCELED
             left.confirm = True
@@ -821,7 +894,9 @@ async def test_contained_storage_finishes_without_cancellation_or_replay(
         await asyncio.wait_for(trial.job, 2)
         await asyncio.wait_for(pending, 2)
         assert events == (
-            [("cancel", "left"), ("stop", "left")] if presentation_active else []
+            [("cancel", "left"), ("stop", "left")]
+            if presentation_active
+            else []
         ) + [("storage trajectory", "right")] + (
             [("play", "left")] if presentation_active else []
         ) + [("rearm", "")]
@@ -849,7 +924,10 @@ async def test_operator_stop_cancels_even_the_contained_arm(monkeypatch):
         with node.guard_robot_dispatch(trajectory_group=right.group_name):
             pytest.fail("storage goal admitted after operator stop")
     assert events[-4:] == [
-        ("cancel", "left"), ("cancel", "right"), ("stop", "left"), ("stop", "right"),
+        ("cancel", "left"),
+        ("cancel", "right"),
+        ("stop", "left"),
+        ("stop", "right"),
     ]
     await asyncio.sleep(0)
     assert trial.job is not None
@@ -858,9 +936,18 @@ async def test_operator_stop_cancels_even_the_contained_arm(monkeypatch):
 
 
 @run
-async def test_default_gap_stops_both_arms_even_outside_presentation(monkeypatch):
+async def test_default_gap_stops_both_arms_even_outside_presentation(
+    monkeypatch,
+):
     node, _, events, left, right = commander_fixture(monkeypatch)
     node._watchdog_trial = None
-    left.presentation_safety_required = right.presentation_safety_required = False
+    left.presentation_safety_required = right.presentation_safety_required = (
+        False
+    )
     assert isinstance(node._handle_sensor_gap("timed out"), RigSafetyError)
-    assert events == [("cancel", "left"), ("stop", "left"), ("cancel", "right"), ("stop", "right")]
+    assert events == [
+        ("cancel", "left"),
+        ("stop", "left"),
+        ("cancel", "right"),
+        ("stop", "right"),
+    ]

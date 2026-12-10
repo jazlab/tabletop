@@ -16,6 +16,7 @@ __pycache__/
 
 # Local session analysis products
 /analysis/
+/output/
 
 # .env file
 .env

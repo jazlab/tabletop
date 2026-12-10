@@ -15,7 +15,9 @@ from tabletop_tasks.tasks import smooth_pursuit
 
 
 @pytest.mark.parametrize("reject", [False, True])
-def test_raster_preplans_before_reveal_and_keeps_original_static_center(monkeypatch, reject):
+def test_raster_preplans_before_reveal_and_keeps_original_static_center(
+    monkeypatch, reject
+):
     center = smooth_pursuit.pose_stamped_msg(position=[0.9525, 0.473, 0.53])
     corner = smooth_pursuit.pose_stamped_msg(position=[0.8605, 0.383, 0.44])
     center_plan, entry_plan = [object(), object()], [object(), object()]
@@ -23,7 +25,9 @@ def test_raster_preplans_before_reveal_and_keeps_original_static_center(monkeypa
     static_plan = object()
     arm = SimpleNamespace(
         plan=AsyncMock(side_effect=[center_plan, entry_plan]),
-        plan_and_move=AsyncMock(), manually_attach_object=AsyncMock(), move=AsyncMock(),
+        plan_and_move=AsyncMock(),
+        manually_attach_object=AsyncMock(),
+        move=AsyncMock(),
     )
 
     @asynccontextmanager
@@ -34,37 +38,61 @@ def test_raster_preplans_before_reveal_and_keeps_original_static_center(monkeypa
         await asyncio.Event().wait()
 
     commander = SimpleNamespace(
-        get_logger=MagicMock(), _moveit=MagicMock(),
-        presentation_manipulation_context=context, validate_task_start_state=MagicMock(),
-        occlude_smartglass=AsyncMock(), reveal_smartglass=AsyncMock(),
+        get_logger=MagicMock(),
+        _moveit=MagicMock(),
+        presentation_manipulation_context=context,
+        validate_task_start_state=MagicMock(),
+        occlude_smartglass=AsyncMock(),
+        reveal_smartglass=AsyncMock(),
         smooth_pursuit_and_reward=never_finish,
     )
     task = smooth_pursuit.SmoothPursuitTask(
-        commander, motion_type="uniform_raster", motion_kwargs={}, num_repetitions=1,
-        object_id="smooth_pursuit_object", robot_name="right_manipulator",
-        static_hold_seconds=0.5, max_motion_generation_attempts=1,
+        commander,
+        motion_type="uniform_raster",
+        motion_kwargs={},
+        num_repetitions=1,
+        object_id="smooth_pursuit_object",
+        robot_name="right_manipulator",
+        static_hold_seconds=0.5,
+        max_motion_generation_attempts=1,
     )
     task.log = MagicMock()
     times, goals = [0.0, 318.264], [corner, corner]
-    monkeypatch.setattr(task, "_raster_targets", lambda: (center, times, goals))
+    monkeypatch.setattr(
+        task, "_raster_targets", lambda: (center, times, goals)
+    )
     planner = AsyncMock(
         return_value=raster_plan,
-        side_effect=PlanningError("fixture in collision", "right_manipulator") if reject else None,
+        side_effect=PlanningError("fixture in collision", "right_manipulator")
+        if reject
+        else None,
     )
     monkeypatch.setattr(smooth_pursuit, "plan_gaze_raster", planner)
 
     async def plan_static(manipulator, stable_center, motion):
-        assert manipulator is arm and stable_center is center and motion is raster_plan
+        assert (
+            manipulator is arm
+            and stable_center is center
+            and motion is raster_plan
+        )
         commander.reveal_smartglass.assert_not_awaited()
         arm.move.assert_not_awaited()
         return static_plan
 
     monkeypatch.setattr(task, "_plan_static_block", plan_static)
-    monkeypatch.setattr(task, "_execute_static_block", execute_static := AsyncMock())
-    monkeypatch.setattr(smooth_pursuit, "asyncio", SimpleNamespace(
-        TaskGroup=asyncio.TaskGroup, wait=asyncio.wait, FIRST_COMPLETED=asyncio.FIRST_COMPLETED,
-        sleep=AsyncMock(),
-    ))
+    monkeypatch.setattr(
+        task, "_execute_static_block", execute_static := AsyncMock()
+    )
+    monkeypatch.setattr(
+        smooth_pursuit,
+        "asyncio",
+        SimpleNamespace(
+            TaskGroup=asyncio.TaskGroup,
+            wait=asyncio.wait,
+            FIRST_COMPLETED=asyncio.FIRST_COMPLETED,
+            sleep=AsyncMock(),
+        ),
+    )
     if reject:
         with pytest.raises(RuntimeError, match="1 attempts"):
             asyncio.run(task.run())
@@ -73,18 +101,32 @@ def test_raster_preplans_before_reveal_and_keeps_original_static_center(monkeypa
         execute_static.assert_not_awaited()
         return
     asyncio.run(task.run())
-    planner.assert_awaited_once_with(commander._moveit, entry_plan[-1], "right_manipulator", times, goals)
-    assert arm.move.await_args_list == [call(center_plan), call(entry_plan), call(raster_plan)]
-    execute_static.assert_awaited_once_with(arm, static_plan)
-    assert [c.args[0] for c in task.log.call_args_list if c.args[0].startswith("RASTER_")] == [
-        "RASTER_START", "RASTER_END"
+    planner.assert_awaited_once_with(
+        commander._moveit, entry_plan[-1], "right_manipulator", times, goals
+    )
+    assert arm.move.await_args_list == [
+        call(center_plan),
+        call(entry_plan),
+        call(raster_plan),
     ]
+    execute_static.assert_awaited_once_with(arm, static_plan)
+    assert [
+        c.args[0]
+        for c in task.log.call_args_list
+        if c.args[0].startswith("RASTER_")
+    ] == ["RASTER_START", "RASTER_END"]
 
 
 @pytest.mark.parametrize("fixture_collision", [False, True])
 @pytest.mark.parametrize(
     "static_block, laps, tracking_ends_early",
-    [(False, 1, False), (True, 1, False), (True, 2, False), (False, 1, True), (True, 1, True)],
+    [
+        (False, 1, False),
+        (True, 1, False),
+        (True, 2, False),
+        (False, 1, True),
+        (True, 1, True),
+    ],
 )
 def test_loaded_start_checked_before_planning_and_only_approach_is_slow(
     monkeypatch, fixture_collision, static_block, laps, tracking_ends_early
@@ -122,7 +164,9 @@ def test_loaded_start_checked_before_planning_and_only_approach_is_slow(
         if manipulator.plan_and_move.await_count == 2:
             # The new motion is outside acquisition and only starts opaque.
             assert commander.occlude_smartglass.await_count == 2
-            assert manipulator.move.await_args_list[-1] == call(holds[-1] if holds else pursuit)
+            assert manipulator.move.await_args_list[-1] == call(
+                holds[-1] if holds else pursuit
+            )
 
     def validate_start(**kwargs):
         manipulator.manually_attach_object.assert_awaited_once_with(
@@ -194,12 +238,17 @@ def test_loaded_start_checked_before_planning_and_only_approach_is_slow(
         else:
             asyncio.run(task.run())
         assert manipulator.plan_and_move.await_args_list == [expected_park]
-        assert not any("GAZE_RETURN_" in c.args[0] for c in task.log.call_args_list)
+        assert not any(
+            "GAZE_RETURN_" in c.args[0] for c in task.log.call_args_list
+        )
         return
 
     asyncio.run(task.run())
     commander.validate_task_start_state.assert_called_once()
-    assert manipulator.plan_and_move.await_args_list == [expected_park, expected_park]
+    assert manipulator.plan_and_move.await_args_list == [
+        expected_park,
+        expected_park,
+    ]
     assert manipulator.plan.await_args_list[:2] == [
         call(
             goal=first_waypoint,
@@ -298,7 +347,10 @@ def test_return_plan_failure_does_not_command_another_move(start_collision):
     )
     task.log = MagicMock()
     error = (
-        PlanningPipelineError(MoveItErrorCodes(val=MoveItErrorCodes.START_STATE_IN_COLLISION), group_name="right_manipulator")
+        PlanningPipelineError(
+            MoveItErrorCodes(val=MoveItErrorCodes.START_STATE_IN_COLLISION),
+            group_name="right_manipulator",
+        )
         if start_collision
         else PlanningError("no route", "right_manipulator")
     )
@@ -309,7 +361,9 @@ def test_return_plan_failure_does_not_command_another_move(start_collision):
     else:
         asyncio.run(task._return_fixture_to_fetched(arm, {}))
         assert task.log.call_args.args[0].startswith("GAZE_RETURN_SKIPPED")
-    arm.plan_and_move.assert_awaited_once_with(goal="fetched", cache_trajectories=False)
+    arm.plan_and_move.assert_awaited_once_with(
+        goal="fetched", cache_trajectories=False
+    )
 
 
 def test_one_lap_configs_preserve_the_standard_sinusoid() -> None:
@@ -344,17 +398,21 @@ def test_one_lap_configs_preserve_the_standard_sinusoid() -> None:
             SimpleNamespace(get_logger=MagicMock()), **config
         )
         task.log = MagicMock()
-        return np.array([
-            (p.pose.position.x, p.pose.position.y, p.pose.position.z)
-            for p in task.generate_sin(**config["motion_kwargs"])
-        ])
+        return np.array(
+            [
+                (p.pose.position.x, p.pose.position.y, p.pose.position.z)
+                for p in task.generate_sin(**config["motion_kwargs"])
+            ]
+        )
 
     short, long = positions(standard), positions(extended)
     mid = len(short) - 1
-    np.testing.assert_allclose(long[:mid + 1], short)
+    np.testing.assert_allclose(long[: mid + 1], short)
     assert np.linalg.norm(long[mid:] - short, axis=1).mean() > 0.05
     # No jump or cusp where the old path would have returned to center.
-    assert np.linalg.norm(long[mid + 1] - 2 * long[mid] + long[mid - 1]) < 0.004
+    assert (
+        np.linalg.norm(long[mid + 1] - 2 * long[mid] + long[mid - 1]) < 0.004
+    )
 
 
 @pytest.mark.parametrize(
@@ -371,7 +429,9 @@ def test_forward_preset_translates_the_entire_path_and_grid(
     directory = Path(__file__).resolve().parent.parent / "config"
 
     def load(file):
-        return yaml.safe_load((directory / file).read_text())["tasks"][0]["kwargs"]
+        return yaml.safe_load((directory / file).read_text())["tasks"][0][
+            "kwargs"
+        ]
 
     original = load(f"smooth_pursuit_{base}.yaml")
     forward = load(f"smooth_pursuit_{base}_{suffix}.yaml")
@@ -400,7 +460,10 @@ def test_forward_preset_translates_the_entire_path_and_grid(
 
     def positions(poses):
         return np.array(
-            [(p.pose.position.x, p.pose.position.y, p.pose.position.z) for p in poses]
+            [
+                (p.pose.position.x, p.pose.position.y, p.pose.position.z)
+                for p in poses
+            ]
         )
 
     shift = np.array([0.0, -offset_m, 0.0])
@@ -411,20 +474,29 @@ def test_forward_preset_translates_the_entire_path_and_grid(
     )
     # Compare the grid set, not the order of numerically tied short steps.
     observed = {tuple(row) for row in positions(forward_holds).round(9)}
-    expected = {tuple(row) for row in (positions(original_holds) + shift).round(9)}
+    expected = {
+        tuple(row) for row in (positions(original_holds) + shift).round(9)
+    }
     assert observed == expected
     assert all(
         p.pose.orientation == forward_path[0].pose.orientation
         for p in forward_path + forward_holds
     )
     if base == "sin_two_laps_static":
-        short, _ = waypoints(load("smooth_pursuit_sin_static_forward_five.yaml"))
+        short, _ = waypoints(
+            load("smooth_pursuit_sin_static_forward_five.yaml")
+        )
         first = positions(short)
         extended = positions(forward_path)
         mid = len(first) - 1
         np.testing.assert_allclose(extended[: mid + 1], first)
         assert np.linalg.norm(extended[mid:] - first, axis=1).mean() > 0.05
-        assert np.linalg.norm(extended[mid + 1] - 2 * extended[mid] + extended[mid - 1]) < 0.004
+        assert (
+            np.linalg.norm(
+                extended[mid + 1] - 2 * extended[mid] + extended[mid - 1]
+            )
+            < 0.004
+        )
 
 
 def test_cancelling_a_hold_does_not_mark_it_complete_or_start_another(

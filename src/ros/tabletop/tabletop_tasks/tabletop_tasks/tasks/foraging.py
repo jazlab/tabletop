@@ -102,11 +102,17 @@ class ForagingTask(BaseObjectInteractionTask):
         super().__init__("foraging_task", commander, trial_generator)
         if startup_pickup_stagger_s is None:
             startup_pickup_stagger_s = (
-                5.0 if isinstance(self._trial_generator, OrderedChoiceAlternating)
+                5.0
+                if isinstance(self._trial_generator, OrderedChoiceAlternating)
                 else 0.0
             )
-        if not math.isfinite(startup_pickup_stagger_s) or startup_pickup_stagger_s < 0:
-            raise ValueError("startup_pickup_stagger_s must be finite and non-negative")
+        if (
+            not math.isfinite(startup_pickup_stagger_s)
+            or startup_pickup_stagger_s < 0
+        ):
+            raise ValueError(
+                "startup_pickup_stagger_s must be finite and non-negative"
+            )
         self._startup_pickup_stagger_s = startup_pickup_stagger_s
 
         self.stimulus_duration = stimulus_duration
@@ -178,9 +184,13 @@ class ForagingTask(BaseObjectInteractionTask):
         ):
             # Calculate reaction time from response time
             reaction_time = response_time - start_time
-            feedback = TrialFeedback(reaction_time=reaction_time, timeout=False)
+            feedback = TrialFeedback(
+                reaction_time=reaction_time, timeout=False
+            )
             self._commit_behavior(
-                feedback, response_time_s=response_time, response_start_time_s=start_time,
+                feedback,
+                response_time_s=response_time,
+                response_start_time_s=start_time,
             )
 
             # Reward monkey and play sound

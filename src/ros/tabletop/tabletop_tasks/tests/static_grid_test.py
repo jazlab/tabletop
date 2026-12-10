@@ -170,7 +170,9 @@ def test_timed_grid_preserves_hold_duration_and_safety_cleanup(
         attached_object_id="smooth_pursuit_object",
     )
     commander.smooth_pursuit_and_reward.assert_not_awaited()
-    assert manipulator.plan_and_move.await_count == (1 if fault in ("planning", "cancelled") else 2)
+    assert manipulator.plan_and_move.await_count == (
+        1 if fault in ("planning", "cancelled") else 2
+    )
     commander._moveit.disallow_collision.assert_called_once_with(
         ("a",), ("b",)
     )

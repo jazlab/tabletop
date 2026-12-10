@@ -72,14 +72,26 @@ display_file="$TABLETOP_DIR/.env"
 [ -s "$display_file" ] || display_file="$TABLETOP_DIR/.env.example"
 novnc_display=$(awk -F= '$1 == "NOVNC_DISPLAY" {print $2; exit}' "$display_file")
 novnc_display=${novnc_display:-:20.0}
+authority="$security_dir/Xauthority"
 old_display=$(cat "$security_dir/Xauthority.display" 2>/dev/null || true)
-if [ ! -s "$security_dir/Xauthority" ] || [ "$old_display" != "$novnc_display" ]; then
+# X11 runs over a shared Unix socket, but the clients have different container
+# hostnames. Match that socket's display number regardless of client hostname.
+has_shared_cookie() {
+    [ -s "$authority" ] && xauth -f "$authority" nlist |
+        awk '$1 == "ffff" { found = 1 } END { exit !found }'
+}
+
+if [ "$old_display" != "$novnc_display" ] || ! has_shared_cookie; then
     cookie=$(openssl rand -hex 16)
-    : > "$security_dir/Xauthority"
-    xauth -f "$security_dir/Xauthority" add "$novnc_display" \
-        MIT-MAGIC-COOKIE-1 "$cookie"
+    authority_tmp=$(mktemp "$security_dir/.Xauthority.XXXXXX")
+    xauth -f "$authority_tmp" add "$novnc_display" MIT-MAGIC-COOKIE-1 "$cookie"
+    shared_record=$(xauth -f "$authority_tmp" nlist | sed 's/^..../ffff/')
+    [ -n "$shared_record" ]
+    : > "$authority_tmp"
+    printf '%s\n' "$shared_record" | xauth -f "$authority_tmp" nmerge -
+    mv -f -- "$authority_tmp" "$authority"
     printf '%s\n' "$novnc_display" > "$security_dir/Xauthority.display"
-    chmod 600 "$security_dir/Xauthority" "$security_dir/Xauthority.display"
+    chmod 600 "$authority" "$security_dir/Xauthority.display"
     $quiet || echo "Created X11 authorization cookie for $novnc_display."
 fi
 

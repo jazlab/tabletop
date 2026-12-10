@@ -67,11 +67,13 @@ def test_raised_preset_keeps_geometry_and_timing_except_height_and_yaw():
     raised_geometry = deepcopy(raised)
     raised_pose = raised_geometry["motion_kwargs"]["center_pose"]
     np.testing.assert_allclose(
-        np.asarray(raised_pose["position"]) - base_pose["position"], offset,
+        np.asarray(raised_pose["position"]) - base_pose["position"],
+        offset,
         atol=1e-12,
     )
     np.testing.assert_allclose(
-        np.asarray(raised_pose["rpy"]) - base_pose["rpy"], [0.0, 0.0, yaw_offset],
+        np.asarray(raised_pose["rpy"]) - base_pose["rpy"],
+        [0.0, 0.0, yaw_offset],
         atol=1e-12,
     )
     raised_pose["position"] = base_pose["position"]
@@ -80,7 +82,10 @@ def test_raised_preset_keeps_geometry_and_timing_except_height_and_yaw():
 
     def positions(poses):
         return np.array(
-            [[p.pose.position.x, p.pose.position.y, p.pose.position.z] for p in poses]
+            [
+                [p.pose.position.x, p.pose.position.y, p.pose.position.z]
+                for p in poses
+            ]
         )
 
     def rotations(poses):
@@ -96,12 +101,16 @@ def test_raised_preset_keeps_geometry_and_timing_except_height_and_yaw():
         sweep = task.generate_sin(**cfg["motion_kwargs"])
         return sweep, task._static_targets(sweep[0])
 
-    for count, low, high in zip((801, 27), geometry(original), geometry(raised)):
+    for count, low, high in zip(
+        (801, 27), geometry(original), geometry(raised)
+    ):
         assert len(low) == len(high) == count
         np.testing.assert_allclose(
             positions(high), positions(low) + offset, rtol=0.0, atol=1e-12
         )
-        assert [p.header.frame_id for p in high] == [p.header.frame_id for p in low]
+        assert [p.header.frame_id for p in high] == [
+            p.header.frame_id for p in low
+        ]
         world_rotation = rotations(high) * rotations(low).inv()
         np.testing.assert_allclose(
             world_rotation.as_rotvec(),

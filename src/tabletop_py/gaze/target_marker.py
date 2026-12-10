@@ -205,8 +205,11 @@ def select_target_marker(
     if provenance is not None:
         identities = np.full(len(markers), -1, dtype=np.int32)
         identities[rows[unique]] = np.asarray(slots)[chosen_slots]
-        provenance.update(marker_slot=identities, marker_stamp_ns=t,
-                          fitted_tool_offset_m=center.copy())
+        provenance.update(
+            marker_slot=identities,
+            marker_stamp_ns=t,
+            fitted_tool_offset_m=center.copy(),
+        )
     result = np.full((len(markers), 3), np.nan)
     result[rows[unique]] = xyz[rows[unique], chosen_slots]
     logger.info(

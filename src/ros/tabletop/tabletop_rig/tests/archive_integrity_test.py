@@ -5,7 +5,10 @@ import numpy as np
 import rosbag2_py as bag
 from flir_camera_msgs.msg import ArchiveFrame
 from rclpy.serialization import serialize_message
-from tabletop_rig.utils.archive_integrity import inspect_archive, installed_archive_hash
+from tabletop_rig.utils.archive_integrity import (
+    inspect_archive,
+    installed_archive_hash,
+)
 
 
 def test_gaps_duplicates_empty_jpeg_and_absent_fields_in_stored_records(

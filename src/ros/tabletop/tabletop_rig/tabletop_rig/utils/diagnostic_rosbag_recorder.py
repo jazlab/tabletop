@@ -38,9 +38,12 @@ from tabletop_interfaces.srv import EyelinkSessionRecording
 from tabletop_rig.utils.flir_preflight import (
     write_flir_preflight_report,
 )
+from tabletop_rig.utils.recording_storage import (
+    recorder_qos_profiles,
+    validate_recording_environment,
+)
 from tabletop_rig.utils.session_integrity import generate_session_report
 from tabletop_rig.utils.task_session import wait_for_task_closeout
-from tabletop_rig.utils.recording_storage import recorder_qos_profiles, validate_recording_environment
 
 _EYELINK_TOPIC = "/eyelink/sample_array"
 
@@ -72,7 +75,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--use-sim-time", action="store_true")
     parser.add_argument("--per-topic-loss-debug", action="store_true")
     parser.add_argument("--qos-profile-overrides-path")
-    parser.add_argument("--dds-identity-preflight-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--dds-identity-preflight-only",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     parser.add_argument("--flir-preflight", action="store_true")
     parser.add_argument("--flir-preflight-timeout", type=float, default=20.0)
     parser.add_argument("--flir-preflight-window", type=float, default=4.0)
@@ -114,7 +121,9 @@ def _make_recorder(args: argparse.Namespace) -> Recorder:
     if args.topics and not args.all_topics:
         record_options.regex = (
             "^(?:"
-            + "|".join(re.escape(topic) for topic in dict.fromkeys(args.topics))
+            + "|".join(
+                re.escape(topic) for topic in dict.fromkeys(args.topics)
+            )
             + ")$"
         )
     record_options.services = convert_service_to_service_event_topic(
@@ -132,10 +141,15 @@ def _make_recorder(args: argparse.Namespace) -> Recorder:
     if args.qos_profile_overrides_path:
         with open(args.qos_profile_overrides_path, encoding="utf-8") as file:
             record_options.topic_qos_profile_overrides = (
-                convert_yaml_to_qos_profile(recorder_qos_profiles(
-                    yaml.safe_load(file),
-                    nas=os.environ.get("TABLETOP_RECORDING_BACKEND", "local") == "nas",
-                ))
+                convert_yaml_to_qos_profile(
+                    recorder_qos_profiles(
+                        yaml.safe_load(file),
+                        nas=os.environ.get(
+                            "TABLETOP_RECORDING_BACKEND", "local"
+                        )
+                        == "nas",
+                    )
+                )
             )
 
     # Give cumulative per-topic loss messages a session identity on /rosout.
@@ -197,9 +211,7 @@ def _wait_for_robot_recording(
         while time.monotonic() < deadline:
             executor.spin_once(timeout_sec=0.05)
             recorder_topics = {
-                topic
-                for topic in required
-                if _recorder_has_topic(node, topic)
+                topic for topic in required if _recorder_has_topic(node, topic)
             }
             if recorder_topics == set(required) and all(
                 count >= 3 for count in counts.values()
@@ -333,13 +345,17 @@ def _request_eyelink_session(
             while not _recorder_has_topic(node, _EYELINK_TOPIC):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise RuntimeError("EyeLink recorder subscription did not appear")
+                    raise RuntimeError(
+                        "EyeLink recorder subscription did not appear"
+                    )
                 executor.spin_once(timeout_sec=min(0.05, remaining))
         remaining_timeout = deadline - time.monotonic()
         if remaining_timeout <= 0:
             raise RuntimeError("EyeLink session request deadline expired")
         future = client.call_async(
-            EyelinkSessionRecording.Request(session_name=session_name, start=start)
+            EyelinkSessionRecording.Request(
+                session_name=session_name, start=start
+            )
         )
         remaining_timeout = max(0.0, deadline - time.monotonic())
         executor.spin_until_future_complete(
@@ -370,8 +386,19 @@ def _check_local_dds_hosts(args, timeout_sec: float = 10.0) -> dict:
         return {"status": "NOT_REQUIRED"}
     if "fastrtps" not in rclpy.get_rmw_implementation_identifier():
         return {"status": "NOT_APPLICABLE"}
-    wanted = {"/joint_states", "/dynamic_joint_states", "/markers", "/teensy/sensor", "/eyelink/sample_array"}
-    wanted.update(topic for topic in args.topics if topic.startswith("/cam_sync/") and topic.endswith(("/archive_frame", "/meta")))
+    wanted = {
+        "/joint_states",
+        "/dynamic_joint_states",
+        "/markers",
+        "/teensy/sensor",
+        "/eyelink/sample_array",
+    }
+    wanted.update(
+        topic
+        for topic in args.topics
+        if topic.startswith("/cam_sync/")
+        and topic.endswith(("/archive_frame", "/meta"))
+    )
     wanted = wanted if args.all_topics else wanted.intersection(args.topics)
     context = Context()
     node = None
@@ -381,25 +408,53 @@ def _check_local_dds_hosts(args, timeout_sec: float = 10.0) -> dict:
         node = rclpy.create_node("nas_dds_identity_preflight", context=context)
         executor = SingleThreadedExecutor(context=context)
         executor.add_node(node)
-        node.create_subscription(JointState, "/joint_states", lambda _msg: None, qos_profile_sensor_data)
-        deadline = time.monotonic()+timeout_sec
+        node.create_subscription(
+            JointState,
+            "/joint_states",
+            lambda _msg: None,
+            qos_profile_sensor_data,
+        )
+        deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
             executor.spin_once(timeout_sec=0.1)
-            own = [ep for ep in node.get_subscriptions_info_by_topic("/joint_states") if ep.node_name == node.get_name()]
+            own = [
+                ep
+                for ep in node.get_subscriptions_info_by_topic("/joint_states")
+                if ep.node_name == node.get_name()
+            ]
             if not own:
                 continue
             prefix = bytes(own[0].endpoint_gid[:4])
-            endpoints = {topic:node.get_publishers_info_by_topic(topic) for topic in wanted}
-            mismatch = {topic:[ep.node_name for ep in eps if bytes(ep.endpoint_gid[:4]) != prefix]
-                        for topic,eps in endpoints.items()}
-            mismatch = {topic:names for topic,names in mismatch.items() if names}
+            endpoints = {
+                topic: node.get_publishers_info_by_topic(topic)
+                for topic in wanted
+            }
+            mismatch = {
+                topic: [
+                    ep.node_name
+                    for ep in eps
+                    if bytes(ep.endpoint_gid[:4]) != prefix
+                ]
+                for topic, eps in endpoints.items()
+            }
+            mismatch = {
+                topic: names for topic, names in mismatch.items() if names
+            }
             if mismatch:
-                raise RuntimeError("NAS DDS host identities differ after a network-interface change: "
+                raise RuntimeError(
+                    "NAS DDS host identities differ after a network-interface change: "
                     f"{mismatch}. Stop tasks and relaunch the acquisition stack with the NAS adapter connected; "
-                    "no robot/controller restart has been attempted automatically.")
+                    "no robot/controller restart has been attempted automatically."
+                )
             if all(endpoints.values()):
-                return {"status":"PASS", "host_prefix":prefix.hex('.'), "topics":sorted(wanted)}
-        raise RuntimeError("NAS DDS preflight timed out waiting for local acquisition publishers")
+                return {
+                    "status": "PASS",
+                    "host_prefix": prefix.hex("."),
+                    "topics": sorted(wanted),
+                }
+        raise RuntimeError(
+            "NAS DDS preflight timed out waiting for local acquisition publishers"
+        )
     finally:
         if executor is not None:
             executor.shutdown()
@@ -418,8 +473,14 @@ def main() -> int:
     if os.environ.get("TABLETOP_RECORDING_BACKEND", "local") == "nas":
         # Like the camera probe, exit the graph participant in a separate PID
         # before constructing the actual recorder (avoid SHM GUID/port reuse).
-        command = [sys.executable, "-m", "tabletop_rig.utils.diagnostic_rosbag_recorder", "--output", args.output,
-                   "--dds-identity-preflight-only"]
+        command = [
+            sys.executable,
+            "-m",
+            "tabletop_rig.utils.diagnostic_rosbag_recorder",
+            "--output",
+            args.output,
+            "--dds-identity-preflight-only",
+        ]
         if args.all_topics:
             command.append("--all-topics")
         elif args.topics:
@@ -452,7 +513,9 @@ def main() -> int:
     spin_started = False
     record_started = False
     eyelink_start_requested = False
-    session_name = os.path.basename(os.path.dirname(os.path.abspath(args.output)))
+    session_name = os.path.basename(
+        os.path.dirname(os.path.abspath(args.output))
+    )
     try:
         recorder.start_spin()
         spin_started = True
@@ -474,7 +537,9 @@ def main() -> int:
                 # Even if the start response is lost, attempt named cleanup
                 # before closing the bag; the request may have reached EyeLink.
                 eyelink_start_requested = True
-                _request_eyelink_session(session_name, start=True, timeout_sec=20.0)
+                _request_eyelink_session(
+                    session_name, start=True, timeout_sec=20.0
+                )
             if preflight_report is not None and not stop_requested.wait(
                 max(0.0, args.flir_recorder_warmup)
             ):
@@ -507,20 +572,31 @@ def main() -> int:
         if record_started:
             if args.all_topics or "/tabletop/task_event" in args.topics:
                 try:
-                    result = wait_for_task_closeout(Path(args.output).resolve().parent)
+                    result = wait_for_task_closeout(
+                        Path(args.output).resolve().parent
+                    )
                     if result is not None and (
                         result.get("status") != "finished"
                         or not result.get("sync_disable_acknowledged")
                         or not result.get("task_events_dds_acknowledged")
                     ):
-                        print(f"WARNING: task closeout not fully verified: {result}", flush=True)
+                        print(
+                            f"WARNING: task closeout not fully verified: {result}",
+                            flush=True,
+                        )
                 except Exception as exc:
-                    print(f"WARNING: could not read task closeout: {exc}", flush=True)
+                    print(
+                        f"WARNING: could not read task closeout: {exc}",
+                        flush=True,
+                    )
             if eyelink_start_requested:
-                print("Finalizing EyeLink before closing rosbag...", flush=True)
+                print(
+                    "Finalizing EyeLink before closing rosbag...", flush=True
+                )
                 try:
                     _request_eyelink_session(
-                        session_name, start=False,
+                        session_name,
+                        start=False,
                         timeout_sec=args.eyelink_finalize_timeout,
                     )
                 except Exception as exc:

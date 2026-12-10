@@ -13,7 +13,9 @@ def test_optitrack_launch_does_not_need_the_gaze_package(tmp_path):
     if ros2 is None:
         pytest.skip("requires the ROS launch CLI")
     launch_file = (
-        Path(__file__).resolve().parent.parent / "launch" / "optitrack.launch.py"
+        Path(__file__).resolve().parent.parent
+        / "launch"
+        / "optitrack.launch.py"
     )
     paths = [
         p

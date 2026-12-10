@@ -103,9 +103,9 @@ def test_conversion_queue_failure_does_not_invalidate_saved_capture(tmp_path):
     node._queue_csv_conversion.side_effect = RuntimeError("worker unavailable")
     response = request_session(node, start=False)
     assert response.success
-    assert json.loads((tmp_path / "session_test/eyelink_integrity.json").read_text())[
-        "edf_saved"
-    ]
+    assert json.loads(
+        (tmp_path / "session_test/eyelink_integrity.json").read_text()
+    )["edf_saved"]
 
 
 def request_session(node, *, start, name="session_test"):

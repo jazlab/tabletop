@@ -659,8 +659,7 @@ async def _validate_branch(
             )
             if segment_jump > _MAX_WAYPOINT_JUMP + 1e-9:
                 raise ValueError(
-                    f"{label} excessive joint wrap "
-                    f"({segment_jump:.6f} rad)"
+                    f"{label} excessive joint wrap ({segment_jump:.6f} rad)"
                 )
             max_jump = max(max_jump, segment_jump)
             total_travel += segment_travel

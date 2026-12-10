@@ -54,12 +54,20 @@ def capture(tmp_path, monkeypatch):
         _queue_csv_conversion=Mock(),
     )
     for method in (
-        "_validate_session_bag_dir", "_start_session_recording",
-        "_configure_sample_data", "_open_data_file", "_close_data_file",
-        "_write_retrieval_report", "start_retrieval", "stop_retrieval",
-        "session_recording_callback", "sample_publisher_matched_callback",
+        "_validate_session_bag_dir",
+        "_start_session_recording",
+        "_configure_sample_data",
+        "_open_data_file",
+        "_close_data_file",
+        "_write_retrieval_report",
+        "start_retrieval",
+        "stop_retrieval",
+        "session_recording_callback",
+        "sample_publisher_matched_callback",
     ):
-        setattr(node, method, MethodType(getattr(eyelink.Eyelink, method), node))
+        setattr(
+            node, method, MethodType(getattr(eyelink.Eyelink, method), node)
+        )
     return node, session_dir
 
 
@@ -75,7 +83,9 @@ def matched(node, *names):
     node.get_subscriptions_info_by_topic.return_value = [
         SimpleNamespace(node_name=name) for name in names
     ]
-    node.sample_publisher_matched_callback(SimpleNamespace(current_count=len(names)))
+    node.sample_publisher_matched_callback(
+        SimpleNamespace(current_count=len(names))
+    )
 
 
 def test_probe_exit_and_mid_run_disconnect_do_not_split_edf(capture):
@@ -92,7 +102,9 @@ def test_probe_exit_and_mid_run_disconnect_do_not_split_edf(capture):
     assert node._retrieving
     reserved = json.loads((session_dir / "eyelink_capture.json").read_text())
     assert re.fullmatch(r"[A-Z2-7]{8}\.edf", reserved["tracker_edf_name"])
-    node.tracker.openDataFile.assert_called_once_with(reserved["tracker_edf_name"])
+    node.tracker.openDataFile.assert_called_once_with(
+        reserved["tracker_edf_name"]
+    )
     node.tracker.startRecording.assert_called_once_with(1, 0, 1, 0)
     node.tracker.stopRecording.assert_not_called()
     assert not (session_dir / "eyelink_received/last.edf").exists()
@@ -101,8 +113,12 @@ def test_probe_exit_and_mid_run_disconnect_do_not_split_edf(capture):
     assert call(node, False).success
     matched(node, "rosbag2_recorder")
     node.tracker.stopRecording.assert_called_once()
-    assert (session_dir / "eyelink_received/last.edf").read_bytes() == b"full recording"
-    assert json.loads((session_dir / "eyelink_integrity.json").read_text())["edf_saved"]
+    assert (
+        session_dir / "eyelink_received/last.edf"
+    ).read_bytes() == b"full recording"
+    assert json.loads((session_dir / "eyelink_integrity.json").read_text())[
+        "edf_saved"
+    ]
     node._queue_csv_conversion.assert_called_once()
     assert not call(node, True).success
 
@@ -113,7 +129,12 @@ def test_failed_edf_transfer_survives_node_restart(capture):
     name = node.tracker.openDataFile.call_args.args[0]
     node.tracker.receiveDataFile.side_effect = RuntimeError("transfer failed")
     assert not call(node, False).success
-    assert json.loads((old / "eyelink_integrity.json").read_text())["tracker_edf_name"] == name
+    assert (
+        json.loads((old / "eyelink_integrity.json").read_text())[
+            "tracker_edf_name"
+        ]
+        == name
+    )
     # The next process has no in-memory error or active-session state.
     node._last_finalization_error = None
     node._active_session_dir = None
@@ -145,8 +166,11 @@ def test_recording_takes_ownership_from_live_gaze(capture):
     node, _ = capture
     matched(node, "gaze_viewer")
     assert call(node, True).success
-    assert [call.args for call in node.tracker.startRecording.call_args_list] == [
-        (0, 0, 1, 0), (1, 0, 1, 0),
+    assert [
+        call.args for call in node.tracker.startRecording.call_args_list
+    ] == [
+        (0, 0, 1, 0),
+        (1, 0, 1, 0),
     ]
     node.tracker.stopRecording.assert_called_once()
     node.tracker.receiveDataFile.assert_not_called()
@@ -154,7 +178,9 @@ def test_recording_takes_ownership_from_live_gaze(capture):
     node.tracker.receiveDataFile.assert_called_once()
 
 
-def test_start_rejects_wrong_mount_or_existing_edf_before_touching_tracker(capture):
+def test_start_rejects_wrong_mount_or_existing_edf_before_touching_tracker(
+    capture,
+):
     node, session_dir = capture
     assert not call(node, True, name="session_other").success
     edf = session_dir / "eyelink_received/last.edf"
@@ -180,11 +206,15 @@ def test_finalization_pins_session_even_if_latest_moves(capture):
 
 def test_simulated_sample_can_be_serialized_to_ros_batch():
     settings = {
-        "simulate_radius": 20.0, "simulate_rotations_per_second": 0.5,
-        "simulate_missing_prob": 0.0, "simulate_saccate_prob": 0.0,
+        "simulate_radius": 20.0,
+        "simulate_rotations_per_second": 0.5,
+        "simulate_missing_prob": 0.0,
+        "simulate_saccate_prob": 0.0,
     }
     node = SimpleNamespace(
-        get_clock=lambda: SimpleNamespace(now=lambda: Time(nanoseconds=1_000_000)),
+        get_clock=lambda: SimpleNamespace(
+            now=lambda: Time(nanoseconds=1_000_000)
+        ),
         param=settings.__getitem__,
     )
     sample = eyelink.Eyelink.generate_simulated_msg(node, 0.0, 200.0)

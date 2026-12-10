@@ -491,11 +491,15 @@ def visualize_calibration(
 
     # Predicted data
     logger.info("Animating predicted marker data")
-    results_path = prediction_path(session_dir, predictions_filename, held_out=True)
+    results_path = prediction_path(
+        session_dir, predictions_filename, held_out=True
+    )
     if not results_path.exists():
         # Old archives used a single ambiguous name. Never label this as a
         # held-out score and never silently fall back to an all-rows export.
-        logger.warning("Legacy predictions file; held-out provenance is unknown")
+        logger.warning(
+            "Legacy predictions file; held-out provenance is unknown"
+        )
         results_path = os.path.join(session_dir, predictions_filename)
     results_df = pd.read_csv(results_path)
     targets = cast(

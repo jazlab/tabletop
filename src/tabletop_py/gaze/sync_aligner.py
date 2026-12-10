@@ -237,5 +237,7 @@ def align_secondary_csv(secondary_file, aligned_secondary_file, y_intercept):
 
 
 if __name__ == "__main__":
-    raise SystemExit("Deprecated legacy aligner: ambiguous pairing and offset-only correction. "
-                     "Use the documented acquisition-specific workflow; no files were written.")
+    raise SystemExit(
+        "Deprecated legacy aligner: ambiguous pairing and offset-only correction. "
+        "Use the documented acquisition-specific workflow; no files were written."
+    )

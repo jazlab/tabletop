@@ -12,11 +12,13 @@ from tabletop_tasks.trial_generators.base import TrialFeedback
     "generator_class, occlusion, logger_name",
     [
         (
-            OrderedChoiceAlternating, {"occlude": [True]},
+            OrderedChoiceAlternating,
+            {"occlude": [True]},
             "ordered_choice_alternating_trial_generator",
         ),
         (
-            RandomChoiceAlternating, {"occlude_prob": 1.0},
+            RandomChoiceAlternating,
+            {"occlude_prob": 1.0},
             "random_choice_alternating_trial_generator",
         ),
     ],

@@ -369,8 +369,11 @@ class URInterface(BaseInterface):
         """A successful stop request alone does not confirm a stopped program."""
         future = self._stop_future
         return (
-            future is not None and future.done() and not future.cancelled()
-            and future.exception() is None and future.result().success
+            future is not None
+            and future.done()
+            and not future.cancelled()
+            and future.exception() is None
+            and future.result().success
             and (await self._get_program_state()).state == ProgramState.STOPPED
             and (await self._get_safety_mode()).mode == SafetyMode.NORMAL
         )
@@ -385,10 +388,14 @@ class URInterface(BaseInterface):
         )
         expected = self.param("program")
         if loaded.program_name not in {expected, f"/programs/{expected}"}:
-            raise RuntimeError("Watchdog trial: loaded program differs from configured External Control")
+            raise RuntimeError(
+                "Watchdog trial: loaded program differs from configured External Control"
+            )
         await self.node.service_call_async(
-            srv_request=Trigger.Request(), srv_client=self._play_client,
-            dispatch_guard=guard, timeout=2.0,
+            srv_request=Trigger.Request(),
+            srv_client=self._play_client,
+            dispatch_guard=guard,
+            timeout=2.0,
         )
 
     async def _wait_for_remote_control(

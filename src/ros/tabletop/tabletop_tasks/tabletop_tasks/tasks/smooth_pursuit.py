@@ -105,7 +105,13 @@ class SmoothPursuitTask(BaseTask):
         commander: Commander,
         *,
         motion_type: Literal[
-            "spiral", "sin", "random", "depth_sweep", "bearing_depth", "static_grid", "uniform_raster"
+            "spiral",
+            "sin",
+            "random",
+            "depth_sweep",
+            "bearing_depth",
+            "static_grid",
+            "uniform_raster",
         ],
         motion_kwargs: Mapping[str, Any],
         num_repetitions: int,
@@ -169,7 +175,9 @@ class SmoothPursuitTask(BaseTask):
                     "A static grid needs one block, a center pose, and a positive time and hold budget"
                 )
         elif static_block_seconds is not None:
-            raise ValueError("A static block duration applies only to a static grid")
+            raise ValueError(
+                "A static block duration applies only to a static grid"
+            )
         self._pursuit_event = _TIMED_PURSUIT_EVENTS.get(motion_type)
         if self._pursuit_event is not None and num_repetitions != 1:
             raise ValueError("A timed calibration path must run exactly once")
@@ -185,7 +193,13 @@ class SmoothPursuitTask(BaseTask):
         if static_hold_seconds is not None:
             if (
                 motion_type
-                not in ("sin", "depth_sweep", "bearing_depth", "static_grid", "uniform_raster")
+                not in (
+                    "sin",
+                    "depth_sweep",
+                    "bearing_depth",
+                    "static_grid",
+                    "uniform_raster",
+                )
                 or num_repetitions < 1
             ):
                 raise ValueError(
@@ -241,12 +255,21 @@ class SmoothPursuitTask(BaseTask):
                 raise ValueError(f"Unsupported motion type: {motion_type}")
 
         self._object_id = object_id
-        if len(marker_to_led_m) != 3 or not all(math.isfinite(x) for x in marker_to_led_m):
-            raise ValueError("marker_to_led_m must be three finite meters in OptiTrack coordinates")
-        self._gaze_geometry = {"marker_description": marker_description, "object": object_id,
-            "arm": robot_name, "marker_to_led_m": list(marker_to_led_m),
-            "offset_frame": "optitrack", "world_from_optitrack_translation_m": OPTITRACK_ORIGIN_M,
-            "world_from_optitrack_rpy_rad": WORLD_FROM_OPTITRACK_RPY}
+        if len(marker_to_led_m) != 3 or not all(
+            math.isfinite(x) for x in marker_to_led_m
+        ):
+            raise ValueError(
+                "marker_to_led_m must be three finite meters in OptiTrack coordinates"
+            )
+        self._gaze_geometry = {
+            "marker_description": marker_description,
+            "object": object_id,
+            "arm": robot_name,
+            "marker_to_led_m": list(marker_to_led_m),
+            "offset_frame": "optitrack",
+            "world_from_optitrack_translation_m": OPTITRACK_ORIGIN_M,
+            "world_from_optitrack_rpy_rad": WORLD_FROM_OPTITRACK_RPY,
+        }
         self._robot_name = robot_name
         self._motion_type = motion_type
         self._motion_kwargs = motion_kwargs
@@ -458,7 +481,9 @@ class SmoothPursuitTask(BaseTask):
         if not isinstance(center_pose, PoseStamped):
             center_pose = pose_stamped_msg(**center_pose)
         if center_pose.header.frame_id not in ("", "world"):
-            raise ValueError("The repeated-bearing path uses the world coordinate frame")
+            raise ValueError(
+                "The repeated-bearing path uses the world coordinate frame"
+            )
         self.log("Generating repeated-bearing depth calibration path")
         p = center_pose.pose.position
         points = gaze_bearing_depth_offsets(**geometry) + [p.x, p.y, p.z]
@@ -472,16 +497,27 @@ class SmoothPursuitTask(BaseTask):
         ]
 
     def _raster_targets(self, center_pose):
-        center = center_pose if isinstance(center_pose, PoseStamped) else pose_stamped_msg(**center_pose)
+        center = (
+            center_pose
+            if isinstance(center_pose, PoseStamped)
+            else pose_stamped_msg(**center_pose)
+        )
         if center.header.frame_id != "world":
             raise ValueError("The uniform raster uses the world frame")
         times, offsets = raster_samples()
         p = center.pose.position
-        return center, times, [
-            pose_stamped_msg(
-                frame_id="world", position=position, orientation=center.pose.orientation
-            ) for position in offsets + [p.x, p.y, p.z]
-        ]
+        return (
+            center,
+            times,
+            [
+                pose_stamped_msg(
+                    frame_id="world",
+                    position=position,
+                    orientation=center.pose.orientation,
+                )
+                for position in offsets + [p.x, p.y, p.z]
+            ],
+        )
 
     def _retime_pursuit(self, trajectory: RobotTrajectory) -> RobotTrajectory:
         if self._corner_speed_fraction is not None:
@@ -502,7 +538,9 @@ class SmoothPursuitTask(BaseTask):
         )
         return stretched
 
-    def _ease_sinusoid_corners(self, trajectory: RobotTrajectory) -> RobotTrajectory:
+    def _ease_sinusoid_corners(
+        self, trajectory: RobotTrajectory
+    ) -> RobotTrajectory:
         """Keep the checked waypoint positions and smoothly stretch tight turns."""
         assert self._corner_speed_fraction is not None
         seed = trajectory[0]
@@ -525,9 +563,14 @@ class SmoothPursuitTask(BaseTask):
                 for p in points
             )
         ):
-            raise ValueError("Corner easing requires a fully timed joint trajectory")
+            raise ValueError(
+                "Corner easing requires a fully timed joint trajectory"
+            )
         times = np.array(
-            [p.time_from_start.sec + p.time_from_start.nanosec * 1e-9 for p in points]
+            [
+                p.time_from_start.sec + p.time_from_start.nanosec * 1e-9
+                for p in points
+            ]
         )
         tcp_link = self._robot_name.removesuffix("_manipulator") + "_eef"
         poses = (trajectory[i].get_pose(tcp_link) for i in range(len(points)))
@@ -539,42 +582,58 @@ class SmoothPursuitTask(BaseTask):
         )
         nanos = np.rint(times_new * 1e9).astype(np.int64)
         if np.any(np.diff(nanos) <= 0):
-            raise ValueError("Corner easing produced non-increasing waypoint times")
+            raise ValueError(
+                "Corner easing produced non-increasing waypoint times"
+            )
         q = np.array([p.positions for p in points])
         v = np.array([p.velocities for p in points])
         a = np.array([p.accelerations for p in points])
         v_new = v / scale[:, None]
-        a_new = a / scale[:, None] ** 2 - v * slope[:, None] / scale[:, None] ** 3
+        a_new = (
+            a / scale[:, None] ** 2 - v * slope[:, None] / scale[:, None] ** 3
+        )
         group = seed.robot_model.get_joint_model_group(group_name)
         limits = dict(
-            zip(group.active_joint_model_names, group.active_joint_model_bounds, strict=True)
+            zip(
+                group.active_joint_model_names,
+                group.active_joint_model_bounds,
+                strict=True,
+            )
         )
         for i, name in enumerate(names):
-            bound, = limits[name]
+            (bound,) = limits[name]
             if not np.isfinite(np.c_[q[:, i], v_new[:, i], a_new[:, i]]).all():
                 raise ValueError(f"Invalid corner-eased values for {name}")
             if bound.velocity_bounded and (
-                np.abs(v_new[:, i]).max() > bound.max_velocity + .001
+                np.abs(v_new[:, i]).max() > bound.max_velocity + 0.001
                 or (np.abs(np.diff(q[:, i])) / (np.diff(nanos) * 1e-9)).max()
-                > bound.max_velocity + .001
+                > bound.max_velocity + 0.001
             ):
-                raise ValueError(f"Corner-eased trajectory exceeds {name} velocity limit")
+                raise ValueError(
+                    f"Corner-eased trajectory exceeds {name} velocity limit"
+                )
             if (
                 bound.acceleration_bounded
-                and np.abs(a_new[:, i]).max() > bound.max_acceleration + .001
+                and np.abs(a_new[:, i]).max() > bound.max_acceleration + 0.001
             ):
-                raise ValueError(f"Corner-eased trajectory exceeds {name} acceleration limit")
+                raise ValueError(
+                    f"Corner-eased trajectory exceeds {name} acceleration limit"
+                )
         for p, ns, velocity, acceleration in zip(
             points, nanos, v_new, a_new, strict=True
         ):
-            p.time_from_start.sec, p.time_from_start.nanosec = divmod(int(ns), 10**9)
+            p.time_from_start.sec, p.time_from_start.nanosec = divmod(
+                int(ns), 10**9
+            )
             p.velocities = velocity.tolist()
             p.accelerations = acceleration.tolist()
         retimed = RobotTrajectory(seed.robot_model)
         retimed.set_robot_trajectory_msg(seed, message)
         retimed.joint_model_group_name = group_name
         if not self.commander._moveit.is_path_valid(retimed, verbose=False):
-            raise ValueError("Corner-eased trajectory failed collision or joint checking")
+            raise ValueError(
+                "Corner-eased trajectory failed collision or joint checking"
+            )
         self.log(
             f"Sinusoid corner easing: {times[-1]:.2f}s → {retimed.duration:.2f}s; "
             f"tightest turn at {100 / scale.max():.0f}% of original speed"
@@ -643,7 +702,11 @@ class SmoothPursuitTask(BaseTask):
         """Plan every hold transition in the loaded scene before reveal."""
         start = pursuit[len(pursuit) - 1]
         plan = []
-        lin_options = _RASTER_LIN_OPTIONS if self._motion_type == "uniform_raster" else {}
+        lin_options = (
+            _RASTER_LIN_OPTIONS
+            if self._motion_type == "uniform_raster"
+            else {}
+        )
         for number, goal in enumerate(self._static_targets(center), start=1):
             try:
                 move = await manipulator.plan(
@@ -677,7 +740,9 @@ class SmoothPursuitTask(BaseTask):
             await manipulator.move(move)
             await self._hold_static_target(number, goal)
 
-    async def _hold_static_target(self, number: int, goal: PoseStamped) -> None:
+    async def _hold_static_target(
+        self, number: int, goal: PoseStamped
+    ) -> None:
         assert self._static_hold_seconds is not None
         p = goal.pose.position
         self.log(
@@ -687,9 +752,13 @@ class SmoothPursuitTask(BaseTask):
         await asyncio.sleep(self._static_hold_seconds)
         self.log(f"STATIC_HOLD_END point={number}")
 
-    def _timed_grid_targets(self, center: PoseStamped) -> Iterator[PoseStamped]:
+    def _timed_grid_targets(
+        self, center: PoseStamped
+    ) -> Iterator[PoseStamped]:
         """Interleave eight 3x3x3 sweeps of a uniform 6x6x6 lattice."""
-        levels = np.linspace(-self._static_half_span_m, self._static_half_span_m, 6)
+        levels = np.linspace(
+            -self._static_half_span_m, self._static_half_span_m, 6
+        )
         # Visit complementary subgrids together to balance coverage early.
         parity = tuple(product(range(2), repeat=3))
         origin = center.pose.position
@@ -698,21 +767,31 @@ class SmoothPursuitTask(BaseTask):
             for i in (0, 7, 1, 6, 2, 5, 3, 4):
                 axes = [levels[p::2] for p in parity[i]]
                 for axis, initial in enumerate(last):
-                    if abs(axes[axis][-1] - initial) < abs(axes[axis][0] - initial):
+                    if abs(axes[axis][-1] - initial) < abs(
+                        axes[axis][0] - initial
+                    ):
                         axes[axis] = axes[axis][::-1]
                 xs, ys, zs = axes
                 for k, z in enumerate(zs):
                     for j, y in enumerate(ys if k % 2 == 0 else ys[::-1]):
-                        for x in xs if (k * len(ys) + j) % 2 == 0 else xs[::-1]:
+                        for x in (
+                            xs if (k * len(ys) + j) % 2 == 0 else xs[::-1]
+                        ):
                             last = (x, y, z)
                             yield pose_stamped_msg(
                                 frame_id=center.header.frame_id,
-                                position=[origin.x + x, origin.y + y, origin.z + z],
+                                position=[
+                                    origin.x + x,
+                                    origin.y + y,
+                                    origin.z + z,
+                                ],
                                 orientation=center.pose.orientation,
                             )
 
     async def _run_timed_static_grid(
-        self, manipulator: ManipulationContextManager, approach_options: Mapping[str, Any]
+        self,
+        manipulator: ManipulationContextManager,
+        approach_options: Mapping[str, Any],
     ) -> None:
         budget = self._static_block_seconds
         hold = self._static_hold_seconds
@@ -777,15 +856,21 @@ class SmoothPursuitTask(BaseTask):
                 ) from exc
             duration = float(move.duration)
             if not math.isfinite(duration) or duration <= 0:
-                raise RuntimeError(f"Invalid move duration for static grid target {number}")
+                raise RuntimeError(
+                    f"Invalid move duration for static grid target {number}"
+                )
             if planned_seconds + duration + hold > budget:
                 break
             plan.append((goal, move, duration))
             planned_seconds += duration + hold
             start = move[len(move) - 1]
         if len(plan) + 1 < 27:
-            raise RuntimeError("Static grid budget cannot fit one 27-point coverage sweep")
-        self.log(f"Preplanned {len(plan) + 1} static grid targets ({planned_seconds:.2f}s)")
+            raise RuntimeError(
+                "Static grid budget cannot fit one 27-point coverage sweep"
+            )
+        self.log(
+            f"Preplanned {len(plan) + 1} static grid targets ({planned_seconds:.2f}s)"
+        )
 
         for trajectory in approaches:
             await manipulator.move(trajectory)
@@ -883,7 +968,10 @@ class SmoothPursuitTask(BaseTask):
         Eye tracking rewards are delivered by smooth_pursuit_and_reward().
         """
         self.log("Starting smooth pursuit task")
-        self.log("PURSUIT_GEOMETRY " + json.dumps(self._gaze_geometry, sort_keys=True))
+        self.log(
+            "PURSUIT_GEOMETRY "
+            + json.dumps(self._gaze_geometry, sort_keys=True)
+        )
 
         # Occlude smartglass before running
         await self.commander.occlude_smartglass()
@@ -923,12 +1011,17 @@ class SmoothPursuitTask(BaseTask):
                     **approach_options,
                 )
                 if self._motion_type == "static_grid":
-                    await self._run_timed_static_grid(manipulator, approach_options)
-                    await self._return_fixture_to_fetched(manipulator, approach_options)
+                    await self._run_timed_static_grid(
+                        manipulator, approach_options
+                    )
+                    await self._return_fixture_to_fetched(
+                        manipulator, approach_options
+                    )
                     return
                 raster = (
                     self._raster_targets(**self._motion_kwargs)
-                    if self._motion_type == "uniform_raster" else None
+                    if self._motion_type == "uniform_raster"
+                    else None
                 )
                 for i in range(self._max_motion_generation_attempts):
                     center_approach = None
@@ -938,20 +1031,30 @@ class SmoothPursuitTask(BaseTask):
                             # Seed the corner from the established center's IK branch.
                             # No approach into the sweep until all motion and holds pass.
                             center_approach = await manipulator.plan(
-                                goal=center, group_name=self._robot_name, **approach_options
+                                goal=center,
+                                group_name=self._robot_name,
+                                **approach_options,
                             )
                             entry = await manipulator.plan(
-                                goal=goals[0], group_name=self._robot_name,
-                                start_state=center_approach[len(center_approach) - 1],
+                                goal=goals[0],
+                                group_name=self._robot_name,
+                                start_state=center_approach[
+                                    len(center_approach) - 1
+                                ],
                                 # The LED is hidden; the entry need not be straight.
                                 **approach_options,
                             )
                             trajectory = await plan_gaze_raster(
-                                self.commander._moveit, entry[len(entry) - 1], self._robot_name,
-                                times, goals,
+                                self.commander._moveit,
+                                entry[len(entry) - 1],
+                                self._robot_name,
+                                times,
+                                goals,
                             )
                             start_trajectory = entry
-                            self.log(f"Validated full gaze raster ({trajectory.duration:.2f}s)")
+                            self.log(
+                                f"Validated full gaze raster ({trajectory.duration:.2f}s)"
+                            )
                             break
 
                         assert self._motion_fn is not None
@@ -1018,7 +1121,9 @@ class SmoothPursuitTask(BaseTask):
                 trajectory = self._retime_pursuit(trajectory)
                 static_plan = (
                     await self._plan_static_block(
-                        manipulator, raster[0] if raster is not None else goals[0], trajectory
+                        manipulator,
+                        raster[0] if raster is not None else goals[0],
+                        trajectory,
                     )
                     if self._static_hold_seconds is not None
                     else None
@@ -1059,7 +1164,10 @@ class SmoothPursuitTask(BaseTask):
                     if execution_task not in finished:
                         execution_task.cancel()
 
-                if execution_task not in finished or execution_task.cancelled():
+                if (
+                    execution_task not in finished
+                    or execution_task.cancelled()
+                ):
                     if static_plan is not None:
                         raise RuntimeError(
                             "Pursuit lap did not finish; static block skipped"
@@ -1071,7 +1179,9 @@ class SmoothPursuitTask(BaseTask):
                     await self._execute_static_block(manipulator, static_plan)
                 await self.commander.occlude_smartglass()
                 raster_visible = False
-                await self._return_fixture_to_fetched(manipulator, approach_options)
+                await self._return_fixture_to_fetched(
+                    manipulator, approach_options
+                )
             finally:
                 try:
                     if raster_visible:

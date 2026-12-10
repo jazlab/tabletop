@@ -80,7 +80,9 @@ class FrameEvidence:
         )
         return dict(
             mode="full" if full else "boundary_sample",
-            sampled_boundaries=None if full else sorted(self.sampled_boundaries),
+            sampled_boundaries=None
+            if full
+            else sorted(self.sampled_boundaries),
             rows_checked=self.rows,
             bag_count=recorded,
             invalid_jpeg=self.invalid_jpeg,

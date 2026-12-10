@@ -109,8 +109,14 @@ class SafetyStreamDeadline:
     def use_trial_deadline(self, timeout: float) -> None:
         """Change only the receipt watchdog; the ordinary clear gate stays strict."""
         with self._lock:
-            if not self._armed or self._inhibited or self._check(self._clock()):
-                raise RuntimeError("Cannot start watchdog trial on an unsafe stream")
+            if (
+                not self._armed
+                or self._inhibited
+                or self._check(self._clock())
+            ):
+                raise RuntimeError(
+                    "Cannot start watchdog trial on an unsafe stream"
+                )
             self._limit = timeout
             self._trial_enabled = True
             self._lock.notify_all()
@@ -119,8 +125,10 @@ class SafetyStreamDeadline:
         """Caller must hold dispatch inhibited until independent evidence passes."""
         with self._lock:
             if (
-                not self._armed or not self._trial_enabled
-                or self._inhibited or self._failure is None
+                not self._armed
+                or not self._trial_enabled
+                or self._inhibited
+                or self._failure is None
             ):
                 raise RuntimeError("No armed watchdog trial hold to finish")
             if self._clock() - self._last >= self.timeout:

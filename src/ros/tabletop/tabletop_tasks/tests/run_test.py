@@ -64,6 +64,7 @@ def _write_config(tmp_path) -> str:
 
 def test_unrecorded_run_does_not_reuse_latest(tmp_path, monkeypatch):
     from tabletop_tasks.run import _current_session_id
+
     (tmp_path / "old_session").mkdir()
     (tmp_path / "latest").symlink_to(tmp_path / "old_session")
     monkeypatch.setenv("ROS_BAG_DIR", str(tmp_path))
@@ -71,16 +72,24 @@ def test_unrecorded_run_does_not_reuse_latest(tmp_path, monkeypatch):
     assert first.startswith("task_") and first != second
 
 
-def test_recorded_task_persists_effective_config_and_closeout(tmp_path, monkeypatch):
+def test_recorded_task_persists_effective_config_and_closeout(
+    tmp_path, monkeypatch
+):
     session = tmp_path / "session_latest"
     session.mkdir()
     ready = session / "flir_preflight.yaml"
     ready.write_text("status: PASS\n")
     monkeypatch.setenv("TABLETOP_REQUIRE_FLIR_PREFLIGHT", "true")
+
     async def mocked_gate(_log):
         return SimpleNamespace(path=ready, require_unchanged=lambda: None)
-    monkeypatch.setattr("tabletop_tasks.run.wait_for_recording_gate", mocked_gate)
-    monkeypatch.setattr("tabletop_tasks.run.code_revision", lambda: "test-revision")
+
+    monkeypatch.setattr(
+        "tabletop_tasks.run.wait_for_recording_gate", mocked_gate
+    )
+    monkeypatch.setattr(
+        "tabletop_tasks.run.code_revision", lambda: "test-revision"
+    )
     config = _write_config(tmp_path)
 
     class FakeTask:
@@ -88,9 +97,17 @@ def test_recorded_task_persists_effective_config_and_closeout(tmp_path, monkeypa
             pass
 
         async def run(self):
-            assert json.loads((session / "task_closeout.json").read_text())["status"] == "running"
+            assert (
+                json.loads((session / "task_closeout.json").read_text())[
+                    "status"
+                ]
+                == "running"
+            )
 
-    with patch("tabletop_tasks.run.importlib.import_module", return_value=SimpleNamespace(FakeTask=FakeTask)):
+    with patch(
+        "tabletop_tasks.run.importlib.import_module",
+        return_value=SimpleNamespace(FakeTask=FakeTask),
+    ):
         commander = FakeCommander()
         asyncio.run(run_tasks(commander, config))
     manifest = json.loads((session / "task_config.json").read_text())
@@ -98,8 +115,10 @@ def test_recorded_task_persists_effective_config_and_closeout(tmp_path, monkeypa
     assert manifest["effective_config"]["tasks"][0]["class"] == "FakeTask"
     closeout = json.loads((session / "task_closeout.json").read_text())
     assert closeout == {
-        "session_id": session.name, "status": "finished",
-        "outcome": task_events.TASK_COMPLETED, "sync_disable_acknowledged": True,
+        "session_id": session.name,
+        "status": "finished",
+        "outcome": task_events.TASK_COMPLETED,
+        "sync_disable_acknowledged": True,
         "task_events_dds_acknowledged": True,
     }
 
@@ -303,7 +322,9 @@ def test_eyelink_recorder_failure_prevents_sync_and_task(
     assert commander.task_events == []
 
 
-def test_safety_fault_during_last_preflight_does_not_enable_trial_ttl(tmp_path, monkeypatch):
+def test_safety_fault_during_last_preflight_does_not_enable_trial_ttl(
+    tmp_path, monkeypatch
+):
     commander = FakeCommander()
     monkeypatch.setenv("TABLETOP_REQUIRE_EYELINK_RECORDER", "true")
 
@@ -464,11 +485,15 @@ def test_waiting_for_preflight_remains_cancellable_without_outputs(
 
 
 @pytest.mark.parametrize("change", ["replace", "remove"])
-def test_prepared_report_must_still_belong_to_same_session(tmp_path, monkeypatch, change):
+def test_prepared_report_must_still_belong_to_same_session(
+    tmp_path, monkeypatch, change
+):
     latest = tmp_path / "latest"
     latest.mkdir()
     report = latest / "flir_preflight.yaml"
-    passed = yaml.safe_dump({"status": "PASS", "robot_recording_preflight": {"status": "PASS"}})
+    passed = yaml.safe_dump(
+        {"status": "PASS", "robot_recording_preflight": {"status": "PASS"}}
+    )
     report.write_text(passed)
     monkeypatch.setenv("ROS_BAG_DIR", str(tmp_path))
     monkeypatch.setenv("TABLETOP_TASK_LAUNCH_EPOCH", "0")
@@ -491,7 +516,9 @@ def test_prepared_report_must_still_belong_to_same_session(tmp_path, monkeypatch
     assert not commander.sync_calls and not commander.task_events
 
 
-def test_recorder_timeout_after_pose_check_still_prevents_trials(tmp_path, monkeypatch):
+def test_recorder_timeout_after_pose_check_still_prevents_trials(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("ROS_BAG_DIR", str(tmp_path))
     monkeypatch.setenv("TABLETOP_REQUIRE_FLIR_PREFLIGHT", "true")
     monkeypatch.setenv("TABLETOP_FLIR_PREFLIGHT_TIMEOUT", "0.01")

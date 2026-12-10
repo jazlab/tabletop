@@ -50,15 +50,21 @@ def test_flir_line3_and_eyelink_status_pin12_are_decoded_independently() -> (
 
 
 def test_all_flir_cameras_have_line3_metadata_and_separate_exposure_trigger():
-    config_path = Path(__file__).resolve().parents[1] / "config/flir_synchronized.yaml"
+    config_path = (
+        Path(__file__).resolve().parents[1] / "config/flir_synchronized.yaml"
+    )
     config = yaml.safe_load(config_path.read_text())
     assert tuple(config["cameras"]) == FLIR_CAMERAS
     for camera in FLIR_CAMERAS:
-        params = config["camera_params_common"] | config["camera_params"][camera]
+        params = (
+            config["camera_params_common"] | config["camera_params"][camera]
+        )
         assert params["line3_selector"] == "Line3"
         assert params["line3_linemode"] == "Input"
         assert params["chunk_mode_active"]
-        assert params["chunk_selector_line_status"] == "ExposureEndLineStatusAll"
+        assert (
+            params["chunk_selector_line_status"] == "ExposureEndLineStatusAll"
+        )
         assert params["chunk_enable_line_status"]
         assert params["trigger_source"] == "Line0"
 
@@ -75,7 +81,9 @@ def test_flir_subscriptions_keep_independent_state_for_all_six():
         for call in node.create_subscription.call_args_list
         if call.args[0] is ImageMetaData
     }
-    assert set(callbacks) == {f"/cam_sync/{name}/meta" for name in FLIR_CAMERAS}
+    assert set(callbacks) == {
+        f"/cam_sync/{name}/meta" for name in FLIR_CAMERAS
+    }
     state = node.state
     _pulse_reference(state, 1.0)
     for i, camera in enumerate(FLIR_CAMERAS):
@@ -99,7 +107,9 @@ def test_flir_distinguishes_unwired_from_idle_source_and_missing_metadata():
 
     def status(now):
         snapshot = state.snapshot()
-        return _channel_status(camera, snapshot.channels[camera], snapshot, now)[0]
+        return _channel_status(
+            camera, snapshot.channels[camera], snapshot, now
+        )[0]
 
     assert status(0.75) == "NO METADATA"
     state.record_flir(camera, 4, 0.76)

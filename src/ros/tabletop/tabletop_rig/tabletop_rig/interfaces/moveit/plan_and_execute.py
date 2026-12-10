@@ -138,15 +138,19 @@ def validate_joint_velocity_limit(
     tolerance = 1e-3  # rad/s; numerical retiming roundoff only
     previous = None
     for point in message.points:
-        if (
-            len(point.positions) != len(message.joint_names)
-            or len(point.velocities) != len(message.joint_names)
-        ):
+        if len(point.positions) != len(message.joint_names) or len(
+            point.velocities
+        ) != len(message.joint_names):
             raise ValueError(f"Missing positions/velocities for {joint_name}")
         position = point.positions[index]
         velocity = point.velocities[index]
-        stamp = point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
-        if not all(math.isfinite(v) for v in (position, velocity, stamp)) or stamp < 0:
+        stamp = (
+            point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
+        )
+        if (
+            not all(math.isfinite(v) for v in (position, velocity, stamp))
+            or stamp < 0
+        ):
             raise ValueError(f"Invalid trajectory values for {joint_name}")
         if abs(velocity) > limit + tolerance:
             raise ValueError(
@@ -156,9 +160,13 @@ def validate_joint_velocity_limit(
             old_stamp, old_position = previous
             dt = stamp - old_stamp
             if dt <= 0:
-                raise ValueError(f"Non-increasing trajectory times for {joint_name}")
+                raise ValueError(
+                    f"Non-increasing trajectory times for {joint_name}"
+                )
             if abs(position - old_position) > (limit + tolerance) * dt:
-                raise ValueError(f"{joint_name} segment speed exceeds {limit:.6f} rad/s")
+                raise ValueError(
+                    f"{joint_name} segment speed exceeds {limit:.6f} rad/s"
+                )
         previous = stamp, position
 
 
@@ -265,7 +273,9 @@ class PlanAndExecuteInterface(BaseInterface):
             FollowJointTrajectory,
             action_name,
             callback_group=MutuallyExclusiveCallbackGroup(),
-            dispatch_guard=lambda: node.guard_robot_dispatch(trajectory_group=self.group_name),
+            dispatch_guard=lambda: node.guard_robot_dispatch(
+                trajectory_group=self.group_name
+            ),
         )
 
         self.log(f"Waiting for {action_name} to become available")
@@ -475,7 +485,9 @@ class PlanAndExecuteInterface(BaseInterface):
         name = "right_shoulder_pan_joint"
         if name not in message.joint_names:
             return
-        group = self._moveit.robot_model.get_joint_model_group("right_manipulator")
+        group = self._moveit.robot_model.get_joint_model_group(
+            "right_manipulator"
+        )
         index = group.active_joint_model_names.index(name)
         bounds = group.active_joint_model_bounds[index][0]
         if not bounds.velocity_bounded:
@@ -1198,7 +1210,9 @@ class PlanAndExecuteInterface(BaseInterface):
                 }
                 validate_stopped_positions(
                     expected,
-                    dict(zip(traj_msg.joint_names, traj_msg.points[0].positions)),
+                    dict(
+                        zip(traj_msg.joint_names, traj_msg.points[0].positions)
+                    ),
                 )
         except ValueError as exc:
             raise ExecutionPreventedError(

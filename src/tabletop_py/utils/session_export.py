@@ -294,9 +294,7 @@ def docker_command(plan: ExportPlan, check_only=False) -> list[str]:
 
 def _verify_and_finish(plan: ExportPlan) -> None:
     """Publish the completion marker only after the final checks and copies succeed."""
-    manifest = json.loads(
-        (plan.output / "export_manifest.json").read_text()
-    )
+    manifest = json.loads((plan.output / "export_manifest.json").read_text())
     validate_manifest(manifest, plan.selected)
     groups = export_groups(plan.output, manifest)
     if groups:
@@ -319,9 +317,7 @@ def _verify_and_finish(plan: ExportPlan) -> None:
                 "status": "complete",
                 "source_metadata_sha256": plan.metadata_sha256,
                 "exported_messages": manifest["total_succeeded"],
-                "exposure_group_status": groups["status"]
-                if groups
-                else None,
+                "exposure_group_status": groups["status"] if groups else None,
             },
             indent=2,
         )

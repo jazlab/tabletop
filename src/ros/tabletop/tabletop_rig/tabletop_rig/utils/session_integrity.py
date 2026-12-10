@@ -257,7 +257,9 @@ def build_session_report(
         )
     if (session_path / "task_config.json").is_file():
         try:
-            closeout = json.loads((session_path / "task_closeout.json").read_text())
+            closeout = json.loads(
+                (session_path / "task_closeout.json").read_text()
+            )
             verified = (
                 closeout.get("session_id") == session_path.name
                 and closeout.get("status") == "finished"
@@ -267,7 +269,9 @@ def build_session_report(
         except (OSError, ValueError):
             closeout, verified = {"status": "unverified"}, False
         _add_check(
-            checks, "PASS" if verified else "WARN", "task_closeout",
+            checks,
+            "PASS" if verified else "WARN",
+            "task_closeout",
             json.dumps(closeout, sort_keys=True),
         )
     for topic in REQUIRED_ROBOT_TOPICS:

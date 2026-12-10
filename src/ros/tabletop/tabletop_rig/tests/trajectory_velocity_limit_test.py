@@ -6,16 +6,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import tabletop_rig.interfaces.moveit.plan_and_execute as module
 import yaml
 from builtin_interfaces.msg import Duration
-from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
-
-import tabletop_rig.interfaces.moveit.plan_and_execute as module
 from tabletop_rig.exceptions import ExecutionPreventedError, TrajectoryError
 from tabletop_rig.interfaces.moveit.plan_and_execute import (
     PlanAndExecuteInterface,
     validate_joint_velocity_limit,
 )
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 JOINT = "right_shoulder_pan_joint"
 
@@ -25,7 +24,10 @@ def test_default_big_object_6_has_no_stacked_request_scaling():
     params = yaml.safe_load((package / "config/commander.yaml").read_text())
     params = params["/commander"]["ros__parameters"]
     for direction in ("present_overrides", "unpresent_overrides"):
-        for section in ("common_manipulation_interface", "right_manipulation_interface"):
+        for section in (
+            "common_manipulation_interface",
+            "right_manipulation_interface",
+        ):
             assert "big_object_6" not in (params[section].get(direction) or {})
     limits = package.parent / "tabletop_moveit_config/config/joint_limits.yaml"
     bounds = yaml.safe_load(limits.read_text())["joint_limits"][JOINT]
@@ -34,11 +36,17 @@ def test_default_big_object_6_has_no_stacked_request_scaling():
 
 
 def message(speed=2.4, distance=1.0, joint=JOINT):
-    return JointTrajectory(joint_names=[joint], points=[
-        JointTrajectoryPoint(positions=[0.0], velocities=[0.0]),
-        JointTrajectoryPoint(positions=[distance], velocities=[speed],
-                             time_from_start=Duration(sec=1)),
-    ])
+    return JointTrajectory(
+        joint_names=[joint],
+        points=[
+            JointTrajectoryPoint(positions=[0.0], velocities=[0.0]),
+            JointTrajectoryPoint(
+                positions=[distance],
+                velocities=[speed],
+                time_from_start=Duration(sec=1),
+            ),
+        ],
+    )
 
 
 @pytest.mark.parametrize("speed", [-2.4, 0.0, 2.4])
@@ -58,7 +66,9 @@ def test_cannot_hide_fast_segment_behind_zero_reported_velocity():
 
 
 def test_left_joint_speed_is_unchanged():
-    validate_joint_velocity_limit(message(3.14, 3.0, "left_shoulder_pan_joint"), JOINT, 2.4)
+    validate_joint_velocity_limit(
+        message(3.14, 3.0, "left_shoulder_pan_joint"), JOINT, 2.4
+    )
 
 
 def test_rejects_missing_derivatives_or_invalid_timing():
@@ -74,8 +84,12 @@ def test_rejects_missing_derivatives_or_invalid_timing():
 
 def interface():
     result = object.__new__(PlanAndExecuteInterface)
-    group = SimpleNamespace(active_joint_model_names=[JOINT],
-        active_joint_model_bounds=[[SimpleNamespace(velocity_bounded=True, max_velocity=2.4)]])
+    group = SimpleNamespace(
+        active_joint_model_names=[JOINT],
+        active_joint_model_bounds=[
+            [SimpleNamespace(velocity_bounded=True, max_velocity=2.4)]
+        ],
+    )
     result._moveit = SimpleNamespace(
         robot_model=SimpleNamespace(get_joint_model_group=lambda name: group),
         get_current_state=lambda: None,
@@ -87,8 +101,12 @@ def interface():
 
 def test_model_bound_used_by_planning_validation():
     obj = interface()
-    trajectory = SimpleNamespace(joint_model_group_name="right_manipulator",
-        get_robot_trajectory_msg=lambda: SimpleNamespace(joint_trajectory=message(3.14)))
+    trajectory = SimpleNamespace(
+        joint_model_group_name="right_manipulator",
+        get_robot_trajectory_msg=lambda: SimpleNamespace(
+            joint_trajectory=message(3.14)
+        ),
+    )
     with pytest.raises(TrajectoryError):
         obj._validate_trajectory(trajectory)
     obj._moveit.is_path_valid.assert_not_called()

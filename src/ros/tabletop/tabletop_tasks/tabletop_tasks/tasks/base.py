@@ -266,17 +266,23 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
         )
         attempt = _active_attempt.get()
         if attempt is not None:
-            self._publish_attempt(attempt, "trial_phase", event_type=event_type)
+            self._publish_attempt(
+                attempt, "trial_phase", event_type=event_type
+            )
 
     def _publish_attempt(self, attempt, kind, **fields):
         publisher = getattr(self.commander, "publish_task_detail", None)
         if publisher is not None:
             spec = attempt.spec
             publisher(
-                kind, attempt_id=attempt.attempt_id,
-                trial_number=spec.trial_number, group_name=spec.group_name,
+                kind,
+                attempt_id=attempt.attempt_id,
+                trial_number=spec.trial_number,
+                group_name=spec.group_name,
                 object_id=spec.object_id,
-                retry_of_trial_number=getattr(spec, "retry_of_trial_number", None),
+                retry_of_trial_number=getattr(
+                    spec, "retry_of_trial_number", None
+                ),
                 **fields,
             )
 
@@ -287,8 +293,11 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
             attempt.feedback = feedback
             if response:
                 self._publish_attempt(
-                    attempt, "behavior_response", reaction_time_s=feedback.reaction_time,
-                    timeout=feedback.timeout, **response,
+                    attempt,
+                    "behavior_response",
+                    reaction_time_s=feedback.reaction_time,
+                    timeout=feedback.timeout,
+                    **response,
                 )
 
     async def _command_reveal(
@@ -415,7 +424,9 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
             end = "failed"
             error_text = None
             try:
-                self._publish_attempt(attempt_state, "attempt_started", local_attempt=attempt + 1)
+                self._publish_attempt(
+                    attempt_state, "attempt_started", local_attempt=attempt + 1
+                )
                 feedback = await self._run_one_trial_attempt(trial_spec)
                 end = "finished" if feedback is not None else "failed"
                 return feedback
@@ -480,7 +491,10 @@ class BaseObjectInteractionTask(BaseTask, metaclass=ABCMeta):
             finally:
                 _active_attempt.reset(token)
                 self._publish_attempt(
-                    attempt_state, "attempt_ended", status=end, error=error_text,
+                    attempt_state,
+                    "attempt_ended",
+                    status=end,
+                    error=error_text,
                     behavior_committed=attempt_state.feedback is not None,
                 )
             # Let any currently presented opposite-arm trial finish before

@@ -467,7 +467,11 @@ class SessionHealthState:
                 topic,
                 current,
                 running=self.running,
-                before_start=(self.running and stamp is not None and stamp < self.started_epoch),
+                before_start=(
+                    self.running
+                    and stamp is not None
+                    and stamp < self.started_epoch
+                ),
             )
 
     def update_disk(self, path: Path = BAG_ROOT) -> None:
@@ -491,7 +495,9 @@ class SessionHealthState:
                 total += lost
         return total
 
-    def record_source_log(self, text: str, stamp: float, publisher: str) -> None:
+    def record_source_log(
+        self, text: str, stamp: float, publisher: str
+    ) -> None:
         parsed = parse_source_loss(text, publisher, stamp, CAMERAS)
         if parsed is not None:
             row, report = parsed
@@ -598,7 +604,8 @@ class SessionHealthState:
             ttl_status, ttl_detail = self._ttl_for_row(row, now_epoch)
             source_lost, source_incomplete = (
                 self.source_loss[row].value(now_epoch)
-                if row in self.source_loss and self.source_loss[row].start is not None
+                if row in self.source_loss
+                and self.source_loss[row].start is not None
                 else (None, True)
             )
             snapshots[row] = RowSnapshot(

@@ -1,78 +1,150 @@
-import sys
 import re
+import sys
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 
-import yaml
 import pytest
+import yaml
 from tabletop_rig.utils import diagnostic_rosbag_recorder
 
 
 @pytest.mark.parametrize("same_host", [True, False])
 def test_nas_dds_identity_guard_never_restarts_drivers(monkeypatch, same_host):
     monkeypatch.setenv("TABLETOP_RECORDING_BACKEND", "nas")
-    own = bytes([1,15,2,3])+bytes(20)
-    remote = own if same_host else bytes([1,15,9,9])+bytes(20)
+    own = bytes([1, 15, 2, 3]) + bytes(20)
+    remote = own if same_host else bytes([1, 15, 9, 9]) + bytes(20)
+
     class Context:
-        def ok(self): return True
+        def ok(self):
+            return True
+
     class Node:
-        def get_name(self): return "nas_dds_identity_preflight"
-        def create_subscription(self,*a): pass
-        def get_subscriptions_info_by_topic(self,*a):
-            return [SimpleNamespace(node_name=self.get_name(),endpoint_gid=own)]
-        def get_publishers_info_by_topic(self,*a):
-            return [SimpleNamespace(node_name="source",endpoint_gid=remote)]
-        def destroy_node(self): pass
+        def get_name(self):
+            return "nas_dds_identity_preflight"
+
+        def create_subscription(self, *a):
+            pass
+
+        def get_subscriptions_info_by_topic(self, *a):
+            return [
+                SimpleNamespace(node_name=self.get_name(), endpoint_gid=own)
+            ]
+
+        def get_publishers_info_by_topic(self, *a):
+            return [SimpleNamespace(node_name="source", endpoint_gid=remote)]
+
+        def destroy_node(self):
+            pass
+
     class Executor:
-        def __init__(self,**kw): pass
-        def add_node(self,*a): pass
-        def spin_once(self,**kw): pass
-        def shutdown(self): pass
-    monkeypatch.setattr(diagnostic_rosbag_recorder,"Context",Context)
-    monkeypatch.setattr(diagnostic_rosbag_recorder,"SingleThreadedExecutor",Executor)
-    monkeypatch.setattr(diagnostic_rosbag_recorder.rclpy,"init",lambda **kw:None)
-    monkeypatch.setattr(diagnostic_rosbag_recorder.rclpy,"shutdown",lambda **kw:None)
-    monkeypatch.setattr(diagnostic_rosbag_recorder.rclpy,"create_node",lambda *a,**kw:Node())
-    monkeypatch.setattr(diagnostic_rosbag_recorder.rclpy,"get_rmw_implementation_identifier",lambda:"rmw_fastrtps_cpp")
-    monkeypatch.setattr(diagnostic_rosbag_recorder.subprocess,"run",lambda *a,**kw:pytest.fail("must not restart anything"))
-    args=Namespace(topics=["/joint_states"],all_topics=False)
+        def __init__(self, **kw):
+            pass
+
+        def add_node(self, *a):
+            pass
+
+        def spin_once(self, **kw):
+            pass
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(diagnostic_rosbag_recorder, "Context", Context)
+    monkeypatch.setattr(
+        diagnostic_rosbag_recorder, "SingleThreadedExecutor", Executor
+    )
+    monkeypatch.setattr(
+        diagnostic_rosbag_recorder.rclpy, "init", lambda **kw: None
+    )
+    monkeypatch.setattr(
+        diagnostic_rosbag_recorder.rclpy, "shutdown", lambda **kw: None
+    )
+    monkeypatch.setattr(
+        diagnostic_rosbag_recorder.rclpy,
+        "create_node",
+        lambda *a, **kw: Node(),
+    )
+    monkeypatch.setattr(
+        diagnostic_rosbag_recorder.rclpy,
+        "get_rmw_implementation_identifier",
+        lambda: "rmw_fastrtps_cpp",
+    )
+    monkeypatch.setattr(
+        diagnostic_rosbag_recorder.subprocess,
+        "run",
+        lambda *a, **kw: pytest.fail("must not restart anything"),
+    )
+    args = Namespace(topics=["/joint_states"], all_topics=False)
     if same_host:
-        assert diagnostic_rosbag_recorder._check_local_dds_hosts(args)["status"] == "PASS"
+        assert (
+            diagnostic_rosbag_recorder._check_local_dds_hosts(args)["status"]
+            == "PASS"
+        )
     else:
-        with pytest.raises(RuntimeError,match="no robot/controller restart"):
+        with pytest.raises(RuntimeError, match="no robot/controller restart"):
             diagnostic_rosbag_recorder._check_local_dds_hosts(args)
 
 
 def test_eyelink_finalization_default_is_bounded_ninety_seconds(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["recorder", "--output", "/tmp/test_bag"])
-    assert diagnostic_rosbag_recorder._parse_args().eyelink_finalize_timeout == 90.0
+    assert (
+        diagnostic_rosbag_recorder._parse_args().eyelink_finalize_timeout
+        == 90.0
+    )
 
 
 def test_task_closeout_is_session_specific_and_bounded(tmp_path):
-    from tabletop_rig.utils.task_session import write_session_json, wait_for_task_closeout
+    from tabletop_rig.utils.task_session import (
+        wait_for_task_closeout,
+        write_session_json,
+    )
+
     assert wait_for_task_closeout(tmp_path, timeout=0) is None
     closeout = tmp_path / "task_closeout.json"
     write_session_json(closeout, {"session_id": "old", "status": "finished"})
-    assert wait_for_task_closeout(tmp_path, timeout=0)["status"] == "wrong_session"
-    write_session_json(closeout, {"session_id": tmp_path.name, "status": "running"})
-    assert wait_for_task_closeout(tmp_path, timeout=0)["status"] == "ack_timeout"
-    write_session_json(closeout, {"session_id": tmp_path.name, "status": "finished"})
+    assert (
+        wait_for_task_closeout(tmp_path, timeout=0)["status"]
+        == "wrong_session"
+    )
+    write_session_json(
+        closeout, {"session_id": tmp_path.name, "status": "running"}
+    )
+    assert (
+        wait_for_task_closeout(tmp_path, timeout=0)["status"] == "ack_timeout"
+    )
+    write_session_json(
+        closeout, {"session_id": tmp_path.name, "status": "finished"}
+    )
     assert wait_for_task_closeout(tmp_path, timeout=0)["status"] == "finished"
 
 
 def test_eyelink_finalization_timeout_remains_overridable(monkeypatch):
-    monkeypatch.setattr(sys, "argv", [
-        "recorder", "--output", "/tmp/test_bag", "--eyelink-finalize-timeout", "120",
-    ])
-    assert diagnostic_rosbag_recorder._parse_args().eyelink_finalize_timeout == 120.0
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "recorder",
+            "--output",
+            "/tmp/test_bag",
+            "--eyelink-finalize-timeout",
+            "120",
+        ],
+    )
+    assert (
+        diagnostic_rosbag_recorder._parse_args().eyelink_finalize_timeout
+        == 120.0
+    )
 
 
 def test_recorder_launch_allows_finalization_and_flush():
     import runpy
+
     from launch import LaunchContext
 
-    launch_path = Path(__file__).resolve().parents[1] / "launch/rosbag.launch.py"
+    launch_path = (
+        Path(__file__).resolve().parents[1] / "launch/rosbag.launch.py"
+    )
     namespace = runpy.run_path(str(launch_path))
     arguments = {arg.name: arg for arg in namespace["declare_arguments"]()}
     grace = "".join(
@@ -208,11 +280,17 @@ def test_topic_allowlist_escapes_names_and_keeps_services(monkeypatch):
 
     monkeypatch.setattr(diagnostic_rosbag_recorder, "Recorder", fake_recorder)
     args = Namespace(
-        output="/tmp/test_bag", storage="mcap", max_bag_size=0,
-        max_cache_size=0, all_topics=False, all_services=False,
+        output="/tmp/test_bag",
+        storage="mcap",
+        max_bag_size=0,
+        max_cache_size=0,
+        all_topics=False,
+        all_services=False,
         topics=["/joint_states", "/dynamic_joint_states", "/camera.v1"],
-        services=["/teensy/set_reward"], use_sim_time=False,
-        qos_profile_overrides_path=None, log_level="info",
+        services=["/teensy/set_reward"],
+        use_sim_time=False,
+        qos_profile_overrides_path=None,
+        log_level="info",
         per_topic_loss_debug=False,
     )
     diagnostic_rosbag_recorder._make_recorder(args)
@@ -242,7 +320,11 @@ def test_robot_gate_requires_live_samples_and_recorder(
                     args[2](None)
 
         def get_subscriptions_info_by_topic(self, topic):
-            return [SimpleNamespace(node_name="rosbag2_recorder")] if recorder_present else []
+            return (
+                [SimpleNamespace(node_name="rosbag2_recorder")]
+                if recorder_present
+                else []
+            )
 
         def destroy_node(self):
             pass
@@ -261,17 +343,30 @@ def test_robot_gate_requires_live_samples_and_recorder(
             pass
 
     monkeypatch.setattr(diagnostic_rosbag_recorder, "Context", FakeContext)
-    monkeypatch.setattr(diagnostic_rosbag_recorder.rclpy, "init", lambda **kw: None)
-    monkeypatch.setattr(diagnostic_rosbag_recorder.rclpy, "create_node", lambda *a, **kw: FakeNode())
-    monkeypatch.setattr(diagnostic_rosbag_recorder, "SingleThreadedExecutor", FakeExecutor)
+    monkeypatch.setattr(
+        diagnostic_rosbag_recorder.rclpy, "init", lambda **kw: None
+    )
+    monkeypatch.setattr(
+        diagnostic_rosbag_recorder.rclpy,
+        "create_node",
+        lambda *a, **kw: FakeNode(),
+    )
+    monkeypatch.setattr(
+        diagnostic_rosbag_recorder, "SingleThreadedExecutor", FakeExecutor
+    )
     with pytest.raises(RuntimeError, match="Robot recording preflight failed"):
         diagnostic_rosbag_recorder._wait_for_robot_recording(
-            Namespace(all_topics=False, topics=["/joint_states", "/dynamic_joint_states"]),
+            Namespace(
+                all_topics=False,
+                topics=["/joint_states", "/dynamic_joint_states"],
+            ),
             timeout_sec=0.01,
         )
 
 
-@pytest.mark.parametrize("mode", ["success", "start_timeout", "preflight_error", "no_eye"])
+@pytest.mark.parametrize(
+    "mode", ["success", "start_timeout", "preflight_error", "no_eye"]
+)
 def test_recorder_owns_eye_capture_and_finalizes_before_closing(
     monkeypatch, tmp_path, mode
 ):
@@ -279,11 +374,16 @@ def test_recorder_owns_eye_capture_and_finalizes_before_closing(
     monkeypatch.setenv("TABLETOP_RECORDING_BACKEND", "local")
     session = tmp_path / "session_2026-12-03_22-21-21"
     args = Namespace(
-        output=str(session / "bag"), flir_preflight=True,
-        dds_identity_preflight_only=False, discovery_soak=0.0,
-        flir_recorder_warmup=0.0, eyelink_finalize_timeout=90.0,
+        output=str(session / "bag"),
+        flir_preflight=True,
+        dds_identity_preflight_only=False,
+        discovery_soak=0.0,
+        flir_recorder_warmup=0.0,
+        eyelink_finalize_timeout=90.0,
         all_topics=False,
-        topics=["/joint_states"] if mode == "no_eye" else ["/eyelink/sample_array"],
+        topics=["/joint_states"]
+        if mode == "no_eye"
+        else ["/eyelink/sample_array"],
     )
     events = []
     handlers = {}
@@ -292,13 +392,21 @@ def test_recorder_owns_eye_capture_and_finalizes_before_closing(
         return lambda: events.append(label)
 
     recorder = SimpleNamespace(
-        start_spin=event("spin_start"), record=event("bag_start"),
-        stop=event("bag_stop"), stop_spin=event("spin_stop"),
+        start_spin=event("spin_start"),
+        record=event("bag_start"),
+        stop=event("bag_stop"),
+        stop_spin=event("spin_stop"),
     )
     monkeypatch.setattr(module, "_parse_args", lambda: args)
     monkeypatch.setattr(module, "_make_recorder", lambda _args: recorder)
-    monkeypatch.setattr(module, "validate_recording_environment", lambda _path: None)
-    monkeypatch.setattr(module, "_run_flir_preflight_with_retries", lambda _: {"status": "PASS"})
+    monkeypatch.setattr(
+        module, "validate_recording_environment", lambda _path: None
+    )
+    monkeypatch.setattr(
+        module,
+        "_run_flir_preflight_with_retries",
+        lambda _: {"status": "PASS"},
+    )
     monkeypatch.setattr(module, "generate_session_report", lambda _path: None)
     monkeypatch.setattr(module.signal, "signal", handlers.__setitem__)
 
@@ -335,7 +443,11 @@ def test_recorder_owns_eye_capture_and_finalizes_before_closing(
         expected.append("eye_start")
     if mode != "start_timeout":
         expected.append("probe_live_samples")
-    expected.append("gate_FAIL" if mode in ("start_timeout", "preflight_error") else "gate_PASS")
+    expected.append(
+        "gate_FAIL"
+        if mode in ("start_timeout", "preflight_error")
+        else "gate_PASS"
+    )
     if mode != "no_eye":
         expected.append("eye_stop")
     assert events == expected + ["bag_stop", "spin_stop"]

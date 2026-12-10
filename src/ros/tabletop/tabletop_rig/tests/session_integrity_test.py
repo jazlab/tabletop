@@ -49,12 +49,16 @@ def _write_flir_preflight(session_dir):
         )
 
 
-def test_unreadable_camera_full_scan_is_error_but_shutdown_is_unverified(tmp_path):
+def test_unreadable_camera_full_scan_is_error_but_shutdown_is_unverified(
+    tmp_path,
+):
     topic = "/cam_sync/left_bottom_cam/archive_frame"
     _write_metadata(tmp_path, {topic: 1})  # No readable splits exist.
     for full, expected in ((False, "WARN"), (True, "ERROR")):
         report = build_session_report(tmp_path, full_archive=full)
-        row = next(c for c in report["checks"] if c["name"] == "left_bottom_cam")
+        row = next(
+            c for c in report["checks"] if c["name"] == "left_bottom_cam"
+        )
         assert row["level"] == expected and "unverified" in row["detail"]
 
 
@@ -137,7 +141,9 @@ def test_zero_teensy_messages_is_a_recording_error(tmp_path):
     counts["/teensy/sensor"] = 0
     _write_metadata(tmp_path, counts)
     report = build_session_report(tmp_path)
-    errors = {row["name"] for row in report["checks"] if row["level"] == "ERROR"}
+    errors = {
+        row["name"] for row in report["checks"] if row["level"] == "ERROR"
+    }
     assert "/teensy/sensor" in errors
 
 

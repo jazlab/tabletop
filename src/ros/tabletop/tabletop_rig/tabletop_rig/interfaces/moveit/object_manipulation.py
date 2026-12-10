@@ -91,6 +91,7 @@ ResetApproach = Callable[
 
 def contained_storage_motion(coro_fn):
     """Mark only the mount fetch/return implementation, including nested uses."""
+
     @functools.wraps(coro_fn)
     async def wrapper(self, *args, **kwargs):
         scope = getattr(self, "_watchdog_storage_scope", None)
@@ -381,7 +382,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         simulate: bool,
         parameter_fallback_prefix: Optional[str] = None,
         execution_shutdown_requested: threading.Event | None = None,
-        watchdog_storage_scope: Callable[[str], AbstractAsyncContextManager] | None = None,
+        watchdog_storage_scope: Callable[[str], AbstractAsyncContextManager]
+        | None = None,
     ):
         """Initializes the ObjectInterface"""
         super().__init__(
@@ -1194,9 +1196,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             )
         return config
 
-    def _get_unpresent_override(
-        self, object_id: str
-    ) -> dict[str, Any] | None:
+    def _get_unpresent_override(self, object_id: str) -> dict[str, Any] | None:
         """Return validated scaling for one object's presentation exit."""
         try:
             overrides = self.param("unpresent_overrides")
@@ -1521,9 +1521,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     goal=goal,
                     use_cache=not fresh_plan,
                     velocity_scaling_factor=velocity_scaling_factor,
-                    acceleration_scaling_factor=(
-                        acceleration_scaling_factor
-                    ),
+                    acceleration_scaling_factor=(acceleration_scaling_factor),
                 ),
                 cache_trajectories=cache_trajectories,
             )
@@ -1634,7 +1632,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 )
 
         await self._leave_presentation_region_impl(
-            object_id, cache_trajectories=cache_trajectories,
+            object_id,
+            cache_trajectories=cache_trajectories,
             **({"fresh_plan": True} if fresh_plan else {}),
         )
 
@@ -1711,7 +1710,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         # unless the previous reset attempt was interrupted and collisions
         # were allowed during the resetting
         pre_reset_complete = False
-        if not reset_interrupted or (not collisions_to_allow and not fresh_plan):
+        if not reset_interrupted or (
+            not collisions_to_allow and not fresh_plan
+        ):
             if (
                 reset_approach is not None
                 and not reset_interrupted
@@ -1745,7 +1746,11 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     goal=self._last_pre_reset_state,
                     use_cache=False,
                     cache_trajectories=False,
-                    **({"planning_pipeline": "linear"} if collisions_to_allow else {}),
+                    **(
+                        {"planning_pipeline": "linear"}
+                        if collisions_to_allow
+                        else {}
+                    ),
                 )
 
             reset_request = copy(config.reset_request)
@@ -1754,7 +1759,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             # start. The full reset now starts from that verified endpoint.
             token = watchdog_replan_start.set(None) if fresh_plan else None
             try:
-                await self.plan_and_execute(reset_request, cache_trajectories=False)
+                await self.plan_and_execute(
+                    reset_request, cache_trajectories=False
+                )
             finally:
                 if token is not None:
                     watchdog_replan_start.reset(token)
@@ -2460,7 +2467,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         )
 
     @validate_and_lock
-    async def present_object(self, object_id: str, *, cache_trajectories=True, fresh_plan=False):
+    async def present_object(
+        self, object_id: str, *, cache_trajectories=True, fresh_plan=False
+    ):
         """Move fetched object to presentation pose (FETCHED → PRESENTED).
 
         Acquires exclusive presentation region lock, moves to presentation
@@ -2481,7 +2490,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 lock not released.
         """
         await self._present_object_impl(
-            object_id, cache_trajectories=cache_trajectories,
+            object_id,
+            cache_trajectories=cache_trajectories,
             **({"fresh_plan": True} if fresh_plan else {}),
         )
 
@@ -2507,7 +2517,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 lock not released.
         """
         await self._unpresent_object_impl(
-            object_id, cache_trajectories=cache_trajectories,
+            object_id,
+            cache_trajectories=cache_trajectories,
             **({"fresh_plan": True} if fresh_plan else {}),
         )
 
@@ -2540,7 +2551,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             ExecutionError: Execution failed.
         """
         await self._reset_object_impl(
-            object_id, cache_trajectories=cache_trajectories,
+            object_id,
+            cache_trajectories=cache_trajectories,
             **({"fresh_plan": True} if fresh_plan else {}),
         )
 

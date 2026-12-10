@@ -33,7 +33,9 @@ GATE_KEYS = (
 def test_snapshot_is_independent_of_later_scope_restoration():
     helper = runpy.run_path(str(LAUNCH_FILE))["commander_scoped_environment"]
     context = LaunchContext()
-    expected = dict(zip(GATE_KEYS, ("true", "true", "123.5", "screen", "true")))
+    expected = dict(
+        zip(GATE_KEYS, ("true", "true", "123.5", "screen", "true"))
+    )
     context.environment.update(expected)
     captured = helper(context)
     for key in GATE_KEYS:

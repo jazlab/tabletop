@@ -624,7 +624,10 @@ def _channel_status(
             and now - channel.last_rise_at <= PULSE_STALE_SECONDS
         ):
             reference = snapshot.channels["teensy"]
-            if not reference.initialized or now - reference.received_at > DATA_STALE_SECONDS:
+            if (
+                not reference.initialized
+                or now - reference.received_at > DATA_STALE_SECONDS
+            ):
                 return "NO REFERENCE", GREY
             if not reference.state and (
                 not reference.last_rise_at
@@ -762,8 +765,11 @@ def render_dashboard(
 
     _text(canvas, "ALIGNED LIVE TRACE", (44, 349), 0.56, MUTED, 2)
     _text(
-        canvas, f"FLIR: Line{FLIR_LINE}, sampled at exposure end",
-        (330, 349), 0.50, MUTED,
+        canvas,
+        f"FLIR: Line{FLIR_LINE}, sampled at exposure end",
+        (330, 349),
+        0.50,
+        MUTED,
     )
     _rounded_rect(canvas, 44, 370, 1856, 947, PANEL)
     plot_left, plot_right = 306, 1415
@@ -787,14 +793,19 @@ def render_dashboard(
         color = COLORS[name]
         _text(canvas, LABELS[name], (72, y + 5), 0.54, color, 2)
         # Don't draw a stale camera's last value as if it were still live.
-        if name not in FLIR_CAMERAS or now - channel.received_at <= DATA_STALE_SECONDS:
+        if (
+            name not in FLIR_CAMERAS
+            or now - channel.received_at <= DATA_STALE_SECONDS
+        ):
             _draw_trace(canvas, channel, color, plot_left, plot_right, y, now)
-        status, status_color = _channel_status(
-            name, channel, snapshot, now
-        )
+        status, status_color = _channel_status(name, channel, snapshot, now)
         _text(canvas, status, (1441, y + 5), 0.43, status_color)
         _text(canvas, str(channel.pulse_count), (1652, y + 5), 0.43, MUTED)
-        lag = "--" if channel.last_lag_ms is None else f"{channel.last_lag_ms:+.1f} ms"
+        lag = (
+            "--"
+            if channel.last_lag_ms is None
+            else f"{channel.last_lag_ms:+.1f} ms"
+        )
         _text(canvas, lag, (1746, y + 5), 0.43, MUTED)
 
     _text(
@@ -863,7 +874,9 @@ def main(args=None) -> None:
     try:
         while not stopped.is_set() and rclpy.ok():
             if visible():
-                cv2.imshow(WINDOW_NAME, render_dashboard(node.state.snapshot()))
+                cv2.imshow(
+                    WINDOW_NAME, render_dashboard(node.state.snapshot())
+                )
             key = cv2.waitKey(100) & 0xFF
             if key in (ord("q"), 27):
                 break

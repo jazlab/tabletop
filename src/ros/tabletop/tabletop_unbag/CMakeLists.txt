@@ -66,6 +66,9 @@ if(BUILD_TESTING)
   set(ament_cmake_uncrustify_FOUND TRUE)
   set(ament_cmake_cpplint_FOUND TRUE)
   set(ament_cmake_lint_cmake_FOUND TRUE)
+  # Keep Flake8's non-conflicting checks, with the same quote, import and
+  # slice conventions as the repository's Ruff hooks.
+  set(ament_cmake_flake8_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/test/ament_flake8.ini")
   ament_lint_auto_find_test_dependencies()
 endif()
 

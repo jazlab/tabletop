@@ -1,19 +1,19 @@
 """Regression tests for delayed FollowJointTrajectory result delivery."""
+
 import asyncio
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import tabletop_rig.interfaces.moveit.plan_and_execute as plan_module
 from action_msgs.msg import GoalStatus
 from control_msgs.action import FollowJointTrajectory
-from trajectory_msgs.msg import JointTrajectory
-
-import tabletop_rig.interfaces.moveit.plan_and_execute as plan_module
 from tabletop_rig.exceptions import ExecutionInterruptedError
 from tabletop_rig.interfaces.moveit.plan_and_execute import (
     PlanAndExecuteInterface,
 )
+from trajectory_msgs.msg import JointTrajectory
 
 
 class _Trajectory:
@@ -72,7 +72,9 @@ def _make_interface(client, *, grace: float):
 
 
 def test_success_status_gets_result_delivery_grace(monkeypatch):
-    monkeypatch.setattr(plan_module, "all_close_robot_states", lambda *a, **k: True)
+    monkeypatch.setattr(
+        plan_module, "all_close_robot_states", lambda *a, **k: True
+    )
     client = _DelayedResultClient(
         status=GoalStatus.STATUS_SUCCEEDED,
         delay=0.04,
@@ -90,14 +92,18 @@ def test_success_status_gets_result_delivery_grace(monkeypatch):
 
 
 def test_active_goal_still_fails_at_execution_deadline(monkeypatch):
-    monkeypatch.setattr(plan_module, "all_close_robot_states", lambda *a, **k: True)
+    monkeypatch.setattr(
+        plan_module, "all_close_robot_states", lambda *a, **k: True
+    )
     client = _DelayedResultClient(
         status=GoalStatus.STATUS_EXECUTING,
         delay=1.0,
     )
     interface = _make_interface(client, grace=0.1)
 
-    with pytest.raises(ExecutionInterruptedError, match="Allowed execution duration"):
+    with pytest.raises(
+        ExecutionInterruptedError, match="Allowed execution duration"
+    ):
         asyncio.run(interface._send_trajectory(_Trajectory()))
 
     assert client.result_cancelled
@@ -144,6 +150,7 @@ def test_success_status_missing_result_fails_if_endpoint_is_not_stationary(
         asyncio.run(interface._send_trajectory(_Trajectory()))
 
     assert client.result_cancelled
+
 
 def test_success_status_missing_result_fails_if_rig_is_not_safe(monkeypatch):
     monkeypatch.setattr(

@@ -60,8 +60,7 @@ setup(
             "rosbag_to_csv = tabletop_rig.utils.rosbag:main",
             "diagnostic_rosbag_recorder = "
             "tabletop_rig.utils.diagnostic_rosbag_recorder:main",
-            "session_integrity = "
-            "tabletop_rig.utils.session_integrity:main",
+            "session_integrity = tabletop_rig.utils.session_integrity:main",
         ],
     },
 )

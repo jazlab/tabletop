@@ -28,7 +28,9 @@ class RecorderReady:
                 "Recording session/report disappeared during startup"
             ) from exc
         if _identity(current) != self.identity:
-            raise RuntimeError("Recording session/report changed during startup")
+            raise RuntimeError(
+                "Recording session/report changed during startup"
+            )
 
 
 def _inspect(path: Path, launch_epoch: float):
@@ -46,7 +48,9 @@ def _inspect(path: Path, launch_epoch: float):
         )
     if report.get("robot_recording_preflight", {}).get("status") != "PASS":
         return None
-    return RecorderReady(path, _identity(stat)), report.get("metadata_rates_hz", {})
+    return RecorderReady(path, _identity(stat)), report.get(
+        "metadata_rates_hz", {}
+    )
 
 
 async def wait_for_recording_gate(log: Callable[[str], None]) -> RecorderReady:
@@ -64,8 +68,12 @@ async def wait_for_recording_gate(log: Callable[[str], None]) -> RecorderReady:
             receipt, rates = checked
             log(
                 "FLIR recording preflight passed: "
-                + ", ".join(f"{k}={v:.1f} Hz" for k, v in sorted(rates.items()))
+                + ", ".join(
+                    f"{k}={v:.1f} Hz" for k, v in sorted(rates.items())
+                )
             )
             return receipt
         await asyncio.sleep(0.1)
-    raise RuntimeError(f"FLIR recording preflight did not pass within {timeout:.1f}s")
+    raise RuntimeError(
+        f"FLIR recording preflight did not pass within {timeout:.1f}s"
+    )

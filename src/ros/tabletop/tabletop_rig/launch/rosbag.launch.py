@@ -16,8 +16,8 @@ Example:
         image_transport:=compressed use_sim_time:=false
 """
 
-import os
 import json
+import os
 from datetime import datetime
 
 import yaml
@@ -99,14 +99,26 @@ def launch_setup(context: LaunchContext) -> list[LaunchDescriptionEntity]:
     bag_dir = os.path.join(session_bag_dir, "bag")
 
     os.makedirs(session_bag_dir, exist_ok=True)
-    with open(os.path.join(session_bag_dir, "recording_storage.json"), "w") as file:
-        json.dump({
-            "backend": os.environ.get("TABLETOP_RECORDING_BACKEND", "local"),
-            "session_root": os.environ["ROS_BAG_DIR"],
-            "nas_source": os.environ.get("TABLETOP_NAS_SOURCE") if os.environ.get("TABLETOP_RECORDING_BACKEND") == "nas" else None,
-            "camera_reader_depth": 512 if os.environ.get("TABLETOP_RECORDING_BACKEND") == "nas" else 32,
-            "camera_reader_reliability": "best_effort",
-        }, file, indent=2)
+    with open(
+        os.path.join(session_bag_dir, "recording_storage.json"), "w"
+    ) as file:
+        json.dump(
+            {
+                "backend": os.environ.get(
+                    "TABLETOP_RECORDING_BACKEND", "local"
+                ),
+                "session_root": os.environ["ROS_BAG_DIR"],
+                "nas_source": os.environ.get("TABLETOP_NAS_SOURCE")
+                if os.environ.get("TABLETOP_RECORDING_BACKEND") == "nas"
+                else None,
+                "camera_reader_depth": 512
+                if os.environ.get("TABLETOP_RECORDING_BACKEND") == "nas"
+                else 32,
+                "camera_reader_reliability": "best_effort",
+            },
+            file,
+            indent=2,
+        )
     try:
         os.remove(symlink_path)
     except FileNotFoundError:
@@ -179,9 +191,7 @@ def launch_setup(context: LaunchContext) -> list[LaunchDescriptionEntity]:
     if LaunchConfiguration("flir_preflight").perform(context) == "true":
         diagnostic_args.append("--flir-preflight")
     recorder_cmd = [diagnostic_executable, *diagnostic_args]
-    recorder_cpu_set = os.environ.get(
-        "TABLETOP_RECORDER_CPU_SET", ""
-    ).strip()
+    recorder_cpu_set = os.environ.get("TABLETOP_RECORDER_CPU_SET", "").strip()
     if recorder_cpu_set:
         print(f"Rosbag recorder CPU affinity: {recorder_cpu_set}")
         recorder_cmd = [

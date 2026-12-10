@@ -99,7 +99,9 @@ def test_session_metrics_persist_until_next_start(tmp_path):
     assert not path.exists()
 
 
-@pytest.mark.parametrize("logger", ["cam_sync", "rig_namespace.cam_sync", CAMERAS[0]])
+@pytest.mark.parametrize(
+    "logger", ["cam_sync", "rig_namespace.cam_sync", CAMERAS[0]]
+)
 def test_cumulative_source_and_dds_loss_are_added_in_one_visible_cell(
     tmp_path, monkeypatch, logger
 ):
@@ -154,12 +156,29 @@ def test_camera_source_report_requires_known_camera_and_matching_publisher():
     fields = "callbacks=100 queue_dropped=7 publish_failed=0"
     good_report = f"[FLIR_PIPELINE] camera={CAMERAS[0]} {fields}"
     for publisher in ("cam_sync", "sync_cam_driver"):
-        assert dashboard.parse_source_loss(good_report, publisher, 1.0, CAMERAS)[0] == CAMERAS[0]
-    assert dashboard.parse_source_loss(good_report, "unrelated", 1.0, CAMERAS) is None
-    assert dashboard.parse_source_loss(good_report, CAMERAS[1], 1.0, CAMERAS) is None
-    assert dashboard.parse_source_loss(
-        f"[FLIR_PIPELINE] camera=unknown {fields}", "cam_sync", 1.0, CAMERAS
-    ) is None
+        assert (
+            dashboard.parse_source_loss(good_report, publisher, 1.0, CAMERAS)[
+                0
+            ]
+            == CAMERAS[0]
+        )
+    assert (
+        dashboard.parse_source_loss(good_report, "unrelated", 1.0, CAMERAS)
+        is None
+    )
+    assert (
+        dashboard.parse_source_loss(good_report, CAMERAS[1], 1.0, CAMERAS)
+        is None
+    )
+    assert (
+        dashboard.parse_source_loss(
+            f"[FLIR_PIPELINE] camera=unknown {fields}",
+            "cam_sync",
+            1.0,
+            CAMERAS,
+        )
+        is None
+    )
 
 
 def test_source_loss_without_baseline_is_partial_and_restart_is_not_a_negative_delta(
@@ -326,7 +345,11 @@ def test_stop_control_render_states(tmp_path):
 def test_recorder_repeats_and_reset_do_not_double_count_losses(tmp_path):
     state = SessionHealthState(tmp_path / "health.json")
     state.record_event(_event(TaskEvent.TASK_STARTED, 100))
-    prefix = "Messages lost on transport layer for topic '/markers'. Total lost: "
+    prefix = (
+        "Messages lost on transport layer for topic '/markers'. Total lost: "
+    )
     for stamp, total in [(102, 10), (103, 10), (104, 2), (105, 4)]:
-        state.record_transport_log(prefix + str(total), stamp, "rosbag2_recorder_session_1")
+        state.record_transport_log(
+            prefix + str(total), stamp, "rosbag2_recorder_session_1"
+        )
     assert state.snapshot(now_epoch=106).rows["optitrack"].transport_lost == 14

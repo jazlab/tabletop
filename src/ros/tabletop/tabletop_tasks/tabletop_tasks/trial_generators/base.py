@@ -116,7 +116,8 @@ class BaseTrialGenerator(LoggerMixin, metaclass=ABCMeta):
     def _retry_spec(self, trial_spec: TrialSpec) -> TrialSpec:
         # Retry the condition, not its already finalized trial identity.
         return dataclasses.replace(
-            trial_spec, trial_number=self._allocate_trial_number(),
+            trial_spec,
+            trial_number=self._allocate_trial_number(),
             retry_of_trial_number=trial_spec.trial_number,
         )
 

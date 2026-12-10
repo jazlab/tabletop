@@ -517,7 +517,9 @@ def test_reduced_speed_config_only_uses_five_percent_motion_limits() -> None:
 
     production_kwargs = production_config["tasks"][0]["kwargs"]
     half_speed_kwargs = half_speed_config["tasks"][0]["kwargs"]
-    assert half_speed_kwargs["motion_velocity_scaling_factor"] == pytest.approx(
+    assert half_speed_kwargs[
+        "motion_velocity_scaling_factor"
+    ] == pytest.approx(
         production_kwargs["motion_velocity_scaling_factor"] * 0.05
     )
     assert half_speed_kwargs[
@@ -533,6 +535,7 @@ def test_reduced_speed_config_only_uses_five_percent_motion_limits() -> None:
         }:
             assert half_speed_kwargs[key] == value
 
-    assert half_speed_config["manipulation_preflight"] == (
-        production_config["manipulation_preflight"]
+    assert (
+        half_speed_config["manipulation_preflight"]
+        == (production_config["manipulation_preflight"])
     )

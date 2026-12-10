@@ -46,7 +46,9 @@ def main(args=None):
         level=logging.INFO, format="%(levelname)s - %(message)s"
     )
 
-    logger.warning("Deprecated legacy pipeline; use tt-gaze-align-pursuit and tt-gaze-fit-pupil for new studies.")
+    logger.warning(
+        "Deprecated legacy pipeline; use tt-gaze-align-pursuit and tt-gaze-fit-pupil for new studies."
+    )
     parser = argparse.ArgumentParser(
         description="Calibrate the gaze estimation model"
     )

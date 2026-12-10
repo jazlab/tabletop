@@ -242,11 +242,15 @@ def _reserve_tracker_edf(session: Path) -> str:
     """Reserve an 8-character EyeLink Host name across container restarts."""
     capture = session / "eyelink_capture.json"
     if capture.exists():
-        raise RuntimeError(f"EyeLink capture already reserved; check {capture}")
+        raise RuntimeError(
+            f"EyeLink capture already reserved; check {capture}"
+        )
     registry = session.parent / ".eyelink-edf-names"
     registry.mkdir(exist_ok=True)
     while True:
-        name = "T" + base64.b32encode(os.urandom(5)).decode("ascii")[:7] + ".edf"
+        name = (
+            "T" + base64.b32encode(os.urandom(5)).decode("ascii")[:7] + ".edf"
+        )
         try:
             with (registry / name).open("x", encoding="utf-8") as marker:
                 marker.write(session.name + "\n")
@@ -254,7 +258,9 @@ def _reserve_tracker_edf(session: Path) -> str:
             continue
         break
     with capture.open("x", encoding="utf-8") as report:
-        json.dump({"tracker_edf_name": name, "session_id": session.name}, report)
+        json.dump(
+            {"tracker_edf_name": name, "session_id": session.name}, report
+        )
         report.flush()
         os.fsync(report.fileno())
     return name
@@ -763,7 +769,9 @@ class Eyelink(BaseNode):
         self.log("Opening data file")
         result = self.tracker.openDataFile(self._tracker_edf_name)
         if isinstance(result, int) and result != 0:
-            raise RuntimeError(f"EyeLink Host failed to open {self._tracker_edf_name}: {result}")
+            raise RuntimeError(
+                f"EyeLink Host failed to open {self._tracker_edf_name}: {result}"
+            )
         self.tracker.sendCommand(
             "add_file_preamble_text 'RECORDED BY EyeLink ROS Node'"
         )
@@ -797,7 +805,9 @@ class Eyelink(BaseNode):
 
         # Pin transfer/report paths to the session that began retrieval, not
         # the mutable latest symlink (also makes exported provenance stable).
-        session_dir = getattr(self, "_active_session_dir", None) or self.session_bag_dir
+        session_dir = (
+            getattr(self, "_active_session_dir", None) or self.session_bag_dir
+        )
         if session_dir is None or not os.path.exists(session_dir):
             self.log(
                 f"session_bag_dir ({self.session_bag_dir}) not provided or "
@@ -822,7 +832,8 @@ class Eyelink(BaseNode):
             ) as staging:
                 temporary_path = os.path.join(staging, "last.edf")
                 result = self.tracker.receiveDataFile(
-                    getattr(self, "_tracker_edf_name", "last.edf"), temporary_path
+                    getattr(self, "_tracker_edf_name", "last.edf"),
+                    temporary_path,
                 )
                 if isinstance(result, int) and result < 0:
                     raise RuntimeError(f"EDF transfer returned {result}")
@@ -850,7 +861,9 @@ class Eyelink(BaseNode):
         stats = None
         if self._last_retrieval_stats is not None:
             stats = asdict(self._last_retrieval_stats)
-            stats["last_tracker_time_ms"] = stats.pop("_last_tracker_time_ms", None)
+            stats["last_tracker_time_ms"] = stats.pop(
+                "_last_tracker_time_ms", None
+            )
         report = {
             "status": "error" if error else "complete",
             "error": error,
@@ -885,7 +898,9 @@ class Eyelink(BaseNode):
         if self._csv_worker is None:
             self._csv_worker = EyeLinkCSVWorker()
         self._csv_worker.submit(edf_path)
-        self.log(f"Queued separate CSV conversion after bag closure: {edf_path}")
+        self.log(
+            f"Queued separate CSV conversion after bag closure: {edf_path}"
+        )
 
     def _start_sample_retrieval_loop(self) -> None:
         """Start the background sample retrieval task.
@@ -971,7 +986,9 @@ class Eyelink(BaseNode):
                 # Reserve durably before asking the Host PC to open a file.
                 # A fresh process opening a different session cannot overwrite
                 # a previous session's untransferred EDF.
-                self._tracker_edf_name = _reserve_tracker_edf(Path(session_dir))
+                self._tracker_edf_name = _reserve_tracker_edf(
+                    Path(session_dir)
+                )
             try:
                 if not self.simulate:
                     if session_dir is not None:
@@ -1061,7 +1078,9 @@ class Eyelink(BaseNode):
 
             session_dir = self._active_session_dir
             if not force and (
-                session_dir is not None or self.goal_ongoing or self.has_subscribers
+                session_dir is not None
+                or self.goal_ongoing
+                or self.has_subscribers
             ):
                 self.log(
                     "Retrieval still needed, can't stop yet",
@@ -1114,11 +1133,15 @@ class Eyelink(BaseNode):
                         f"Error processing datafile: {report_error}",
                         severity="ERROR",
                     )
-                if session_dir is not None and not self._write_retrieval_report(
-                    edf_path, report_error
+                if (
+                    session_dir is not None
+                    and not self._write_retrieval_report(
+                        edf_path, report_error
+                    )
                 ):
                     report_error = (
-                        report_error or "Could not persist EyeLink integrity report"
+                        report_error
+                        or "Could not persist EyeLink integrity report"
                     )
 
             self._retrieving = False
@@ -1168,8 +1191,13 @@ class Eyelink(BaseNode):
         """Start or finalize only the recorder-owned session named in the request."""
         name = request.session_name
         try:
-            if not name.startswith("session_") or os.path.basename(name) != name:
-                raise ValueError("Expected a recorder-created EyeLink session name")
+            if (
+                not name.startswith("session_")
+                or os.path.basename(name) != name
+            ):
+                raise ValueError(
+                    "Expected a recorder-created EyeLink session name"
+                )
             with self._retrieval_lock:
                 active = self._active_session_dir
                 if active is not None and os.path.basename(active) != name:
@@ -1190,12 +1218,12 @@ class Eyelink(BaseNode):
                     elif self.simulate:
                         response.message = "Simulated EyeLink samples drained"
                     else:
-                        response.message = (
-                            "EyeLink samples drained and EDF/integrity report saved; CSV is separate"
-                        )
+                        response.message = "EyeLink samples drained and EDF/integrity report saved; CSV is separate"
                 elif self._finished_session_name == name:
                     response.success = True
-                    response.message = f"EyeLink session {name} already finalized"
+                    response.message = (
+                        f"EyeLink session {name} already finalized"
+                    )
                 else:
                     raise RuntimeError(f"No EyeLink recording for {name}")
         except Exception as exc:
@@ -1211,7 +1239,9 @@ class Eyelink(BaseNode):
         try:
             with self._retrieval_lock:
                 if self._active_session_dir is not None:
-                    raise RuntimeError("Use the named session service to finalize a recording")
+                    raise RuntimeError(
+                        "Use the named session service to finalize a recording"
+                    )
                 response.success = self.stop_retrieval(force=True)
                 response.message = (
                     "EyeLink live retrieval stopped"
@@ -1309,7 +1339,9 @@ class Eyelink(BaseNode):
             + (mask == 2) * min_pos
         )
 
-        msg.left_x, msg.left_y, msg.right_x, msg.right_y = map(float, masked_pos)
+        msg.left_x, msg.left_y, msg.right_x, msg.right_y = map(
+            float, masked_pos
+        )
         msg.left_pupil = float(
             np.random.choice(
                 [5000, MISSING_DATA], p=[p_normal + p_saccate, p_missing]
