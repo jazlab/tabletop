@@ -22,6 +22,7 @@ from std_srvs.srv import Trigger
 from ur_dashboard_msgs.action import SetMode
 from ur_dashboard_msgs.msg import ProgramState, RobotMode, SafetyMode
 from ur_dashboard_msgs.srv import (
+    GetLoadedProgram,
     GetProgramState,
     GetRobotMode,
     GetSafetyMode,
@@ -120,6 +121,7 @@ class URInterface(BaseInterface):
             SetMode,
             f"{self._state_helper_ns}/set_mode",
             callback_group=ReentrantCallbackGroup(),
+            dispatch_guard=node.guard_robot_dispatch,
         )
 
         # Parameter query service clients (one per node namespace)
@@ -267,6 +269,7 @@ class URInterface(BaseInterface):
             srv_request=Trigger.Request(),
             srv_client=srv_client,
             timeout=timeout,
+            dispatch_guard=self.node.guard_robot_dispatch,
         )
         return cast(Trigger.Response, response)
 
@@ -291,6 +294,7 @@ class URInterface(BaseInterface):
         response = await self.node.service_call_async(
             srv_request=Load.Request(filename=filename),
             srv_client=srv_client,
+            dispatch_guard=self.node.guard_robot_dispatch,
         )
         return cast(Load.Response, response)
 
@@ -360,6 +364,39 @@ class URInterface(BaseInterface):
             ),
         )
         return response.state
+
+    async def watchdog_confirm_stopped(self) -> bool:
+        """A successful stop request alone does not confirm a stopped program."""
+        future = self._stop_future
+        return (
+            future is not None
+            and future.done()
+            and not future.cancelled()
+            and future.exception() is None
+            and future.result().success
+            and (await self._get_program_state()).state == ProgramState.STOPPED
+            and (await self._get_safety_mode()).mode == SafetyMode.NORMAL
+        )
+
+    async def watchdog_play(self, guard) -> None:
+        """Replay only External Control; never unlock or reset UR safety."""
+        loaded = await self.node.service_call_async(
+            srv_request=GetLoadedProgram.Request(),
+            srv_type=GetLoadedProgram,
+            srv_name=f"{self._dashboard_ns}/get_loaded_program",
+            timeout=2.0,
+        )
+        expected = self.param("program")
+        if loaded.program_name not in {expected, f"/programs/{expected}"}:
+            raise RuntimeError(
+                "Watchdog trial: loaded program differs from configured External Control"
+            )
+        await self.node.service_call_async(
+            srv_request=Trigger.Request(),
+            srv_client=self._play_client,
+            dispatch_guard=guard,
+            timeout=2.0,
+        )
 
     async def _wait_for_remote_control(
         self, timeout: Optional[float] = None
@@ -667,7 +704,7 @@ class URInterface(BaseInterface):
         self.log("URInterface successfully reset, ")
         await asyncio.sleep(post_reset_delay)
 
-    def stop_program(self) -> None:
+    def stop_program(self, *, force: bool = False) -> None:
         """Call the UR dashboard stop service asynchronously (thread-safe).
 
         Initiates a non-blocking stop request via the dashboard_client/stop
@@ -689,7 +726,9 @@ class URInterface(BaseInterface):
           ``self._stop_future`` (prevents redundant stops while the robot
           is already stopped and the operator is recovering).
         """
-        if self._stop_future is not None:
+        # A fatal session stop supersedes any stop from a recoverable laser
+        # break: a dashboard replay may already have been issued in between.
+        if not force and self._stop_future is not None:
             if not self._stop_future.done():
                 # A stop request is already in flight; do not flood the
                 # dashboard with duplicate requests.
