@@ -2,7 +2,7 @@
 # Route and launch ROS 2 nodes/services in container (wraps ros2 launch)
 # Usage: tt-launch [<launch_type>] [<launch_options>...]
 # Runs on: container
-# Environment: ROS_LOG_DIR, FOXGLOVE_PORT
+# Environment: ROS_LOG_DIR
 # Logic: Case statement routes launch_type to a ros2 launch command; sets per-launch log directories
 
 set -eo pipefail
@@ -28,7 +28,6 @@ Launch types:
   optitrack          OptiTrack motion capture system
   rosbag             ROS bag recorder
   rviz               RViz visualization
-  foxglove           Foxglove bridge for visualization
   moveit             MoveIt interactive planning (standalone move_group + RViz)
 
 Any additional arguments are forwarded to ros2 launch.
@@ -43,11 +42,6 @@ case $1 in
         exit 0
         ;;
 
-    foxglove)
-        # Foxglove bridge for visualization
-        export ROS_LOG_DIR="$ROS_LOG_DIR/foxglove"
-        LAUNCH="foxglove_bridge foxglove_bridge_launch.xml port:=$FOXGLOVE_PORT"
-        ;;
     moveit)
         # MoveIt interactive planning (standalone move_group + RViz)
         export ROS_LOG_DIR="$ROS_LOG_DIR/moveit"

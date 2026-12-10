@@ -38,6 +38,11 @@ from launch_ros.actions import LifecycleNode, Node, SetROSLogDir
 from launch_ros.events.lifecycle import ChangeState
 from launch_ros.substitutions import FindPackageShare
 
+# Keep these defaults in sync with tabletop_py.gaze.rig_geometry. The ROS
+# launch loader uses system Python; it must not import the optional gaze venv.
+OPTITRACK_ORIGIN_M = (0.983, 0.623, 0.31)
+WORLD_FROM_OPTITRACK_RPY = (math.pi / 2, 0.0, math.pi / 2)
+
 
 def declare_arguments():
     return [
@@ -117,18 +122,17 @@ def generate_launch_description():
         output="both",
         arguments=[
             "--x",
-            # "0.524",
-            "0.983",
+            str(OPTITRACK_ORIGIN_M[0]),
             "--y",
-            "0.623",
+            str(OPTITRACK_ORIGIN_M[1]),
             "--z",
-            "0.31",
+            str(OPTITRACK_ORIGIN_M[2]),
             "--yaw",
-            str(math.pi / 2),
+            str(WORLD_FROM_OPTITRACK_RPY[2]),
             "--pitch",
-            "0",
+            str(WORLD_FROM_OPTITRACK_RPY[1]),
             "--roll",
-            str(math.pi / 2),
+            str(WORLD_FROM_OPTITRACK_RPY[0]),
             "--frame-id",
             "world",
             "--child-frame-id",
