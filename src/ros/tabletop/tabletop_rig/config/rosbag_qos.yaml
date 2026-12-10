@@ -1,0 +1,106 @@
+# Bounded archive reader; stop checks use native FrameIDs to detect loss.
+"/cam_sync/left_front_top_cam/archive_frame": &camera_image
+  history: keep_last
+  depth: 32
+  reliability: best_effort
+  durability: volatile
+"/cam_sync/left_back_top_cam/archive_frame": *camera_image
+"/cam_sync/left_bottom_cam/archive_frame": *camera_image
+"/cam_sync/right_front_top_cam/archive_frame": *camera_image
+"/cam_sync/right_back_top_cam/archive_frame": *camera_image
+"/cam_sync/right_bottom_cam/archive_frame": *camera_image
+
+"/cam_sync/left_front_top_cam/archive_drop": &camera_drop
+  history: keep_last
+  depth: 512
+  reliability: reliable
+  durability: volatile
+"/cam_sync/left_back_top_cam/archive_drop": *camera_drop
+"/cam_sync/left_bottom_cam/archive_drop": *camera_drop
+"/cam_sync/right_front_top_cam/archive_drop": *camera_drop
+"/cam_sync/right_back_top_cam/archive_drop": *camera_drop
+"/cam_sync/right_bottom_cam/archive_drop": *camera_drop
+
+"/teensy/sensor":
+  history: keep_last
+  depth: 1000
+  reliability: best_effort
+  durability: volatile
+
+"/eyelink/sample_array":
+  history: keep_last
+  depth: 1000
+  reliability: reliable
+  durability: volatile
+
+"/tabletop/task_event":
+  history: keep_last
+  depth: 5000
+  reliability: reliable
+  durability: transient_local
+
+"/markers":
+  history: keep_last
+  depth: 1000
+  reliability: reliable
+  durability: volatile
+
+"/optitrack/frame_identity":
+  history: keep_last
+  depth: 512
+  reliability: reliable
+  durability: volatile
+
+"/tf_static":
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: transient_local
+
+"/rigid_bodies":
+  history: keep_last
+  depth: 1000
+  reliability: reliable
+  durability: volatile
+
+"/joint_states":
+  history: keep_last
+  depth: 500
+  reliability: best_effort
+  durability: volatile
+
+"/dynamic_joint_states":
+  history: keep_last
+  depth: 500
+  reliability: best_effort
+  durability: volatile
+
+"/left_io_and_status_controller/io_states":
+  history: keep_last
+  depth: 500
+  reliability: best_effort
+  durability: volatile
+
+"/left_tcp_pose_broadcaster/pose":
+  history: keep_last
+  depth: 500
+  reliability: best_effort
+  durability: volatile
+
+"/right_tcp_pose_broadcaster/pose":
+  history: keep_last
+  depth: 500
+  reliability: best_effort
+  durability: volatile
+
+"/left_force_torque_sensor_broadcaster/wrench":
+  history: keep_last
+  depth: 500
+  reliability: best_effort
+  durability: volatile
+
+"/right_force_torque_sensor_broadcaster/wrench":
+  history: keep_last
+  depth: 500
+  reliability: best_effort
+  durability: volatile

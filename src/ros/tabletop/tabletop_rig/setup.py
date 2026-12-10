@@ -54,6 +54,9 @@ setup(
             "flic_smash_test = tabletop_rig.nodes.flic_smash_test:main",
             "system_check = tabletop_rig.nodes.system_check:main",
             "rosbag_to_csv = tabletop_rig.utils.rosbag:main",
+            "diagnostic_rosbag_recorder = "
+            "tabletop_rig.utils.diagnostic_rosbag_recorder:main",
+            "session_integrity = tabletop_rig.utils.session_integrity:main",
         ],
     },
 )
