@@ -30,6 +30,7 @@ Safety:
 """
 
 import asyncio
+import math
 import os
 import threading
 from collections.abc import Callable
@@ -97,6 +98,11 @@ from tabletop_rig.utils.ros import (
     all_close_robot_states,
     robot_trajectory_copy,
 )
+from tabletop_rig.watchdog_trial import (
+    JOINTS,
+    validate_stopped_positions,
+    watchdog_replan_start,
+)
 
 
 def _is_constraints_goal(goal: Any) -> bool:
@@ -111,6 +117,57 @@ def _is_constraints_goal(goal: Any) -> bool:
         and len(goal) > 0
         and all(isinstance(c, Constraints) for c in goal)
     )
+
+
+def validate_joint_velocity_limit(
+    message: JointTrajectory, joint_name: str, limit: float
+) -> None:
+    """Check reported velocities and segment displacement against a limit.
+
+    Reject malformed timing or missing derivatives rather than letting a raw
+    trajectory bypass the retimer. This checks the commanded message, not
+    measured hardware tracking or the controller's internal interpolation.
+    """
+    if joint_name not in message.joint_names:
+        return
+    if not math.isfinite(limit) or limit <= 0:
+        raise ValueError(f"Invalid velocity bound for {joint_name}: {limit}")
+    if not message.points:
+        raise ValueError(f"Empty trajectory for {joint_name}")
+    index = message.joint_names.index(joint_name)
+    tolerance = 1e-3  # rad/s; numerical retiming roundoff only
+    previous = None
+    for point in message.points:
+        if len(point.positions) != len(message.joint_names) or len(
+            point.velocities
+        ) != len(message.joint_names):
+            raise ValueError(f"Missing positions/velocities for {joint_name}")
+        position = point.positions[index]
+        velocity = point.velocities[index]
+        stamp = (
+            point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
+        )
+        if (
+            not all(math.isfinite(v) for v in (position, velocity, stamp))
+            or stamp < 0
+        ):
+            raise ValueError(f"Invalid trajectory values for {joint_name}")
+        if abs(velocity) > limit + tolerance:
+            raise ValueError(
+                f"{joint_name} velocity {velocity:.6f} exceeds {limit:.6f} rad/s"
+            )
+        if previous is not None:
+            old_stamp, old_position = previous
+            dt = stamp - old_stamp
+            if dt <= 0:
+                raise ValueError(
+                    f"Non-increasing trajectory times for {joint_name}"
+                )
+            if abs(position - old_position) > (limit + tolerance) * dt:
+                raise ValueError(
+                    f"{joint_name} segment speed exceeds {limit:.6f} rad/s"
+                )
+        previous = stamp, position
 
 
 class PlanAndExecuteInterface(BaseInterface):
@@ -150,6 +207,7 @@ class PlanAndExecuteInterface(BaseInterface):
         moveit_interface: MoveItInterface,
         safe_to_execute_condition: Callable[[], bool],
         parameter_fallback_prefix: Optional[str] = None,
+        execution_shutdown_requested: threading.Event | None = None,
     ):
         """Initializes the MoveItPlanInterface
 
@@ -173,6 +231,7 @@ class PlanAndExecuteInterface(BaseInterface):
 
         # REQUIRED user callback that is checked before executing
         self._safe_to_execute_condition = safe_to_execute_condition
+        self._execution_shutdown_requested = execution_shutdown_requested
 
         # Trajectory cache to store previously executed trajectories
         base_dir: str = self.param("trajectory_cache.base_dir")
@@ -214,6 +273,9 @@ class PlanAndExecuteInterface(BaseInterface):
             FollowJointTrajectory,
             action_name,
             callback_group=MutuallyExclusiveCallbackGroup(),
+            dispatch_guard=lambda: node.guard_robot_dispatch(
+                trajectory_group=self.group_name
+            ),
         )
 
         self.log(f"Waiting for {action_name} to become available")
@@ -418,6 +480,20 @@ class PlanAndExecuteInterface(BaseInterface):
 
         return trajectory
 
+    def _check_right_base_velocity(self, message: JointTrajectory) -> None:
+        """Use the same model bound as TOTG, including for direct execute()."""
+        name = "right_shoulder_pan_joint"
+        if name not in message.joint_names:
+            return
+        group = self._moveit.robot_model.get_joint_model_group(
+            "right_manipulator"
+        )
+        index = group.active_joint_model_names.index(name)
+        bounds = group.active_joint_model_bounds[index][0]
+        if not bounds.velocity_bounded:
+            raise ValueError(f"No configured velocity limit for {name}")
+        validate_joint_velocity_limit(message, name, bounds.max_velocity)
+
     def _validate_trajectory(self, trajectory: RobotTrajectory):
         """Validate trajectory against current planning scene.
 
@@ -431,7 +507,18 @@ class PlanAndExecuteInterface(BaseInterface):
         """
         self.log("Validating trajectory", severity="DEBUG")
 
-        if not self._moveit.is_path_valid(trajectory):
+        try:
+            self._check_right_base_velocity(
+                trajectory.get_robot_trajectory_msg().joint_trajectory
+            )
+        except ValueError as exc:
+            self.log(str(exc), severity="WARN")
+            raise TrajectoryError(
+                TrajectoryErrorCodes.INVALID_TRAJECTORY,
+                group_name=trajectory.joint_model_group_name,
+            ) from exc
+
+        if not self._moveit.is_path_valid(trajectory, verbose=False):
             raise TrajectoryError(
                 TrajectoryErrorCodes.INVALID_TRAJECTORY,
                 group_name=trajectory.joint_model_group_name,
@@ -557,16 +644,24 @@ class PlanAndExecuteInterface(BaseInterface):
             params = PlanRequestParameters(
                 self._moveit.moveit_py, request.planning_pipeline
             )
-            if request.planning_time is not None:
-                params.planning_time = request.planning_time
+            planning_params = [params]
         else:
             assert isinstance(request.planning_pipeline, (list, tuple))
             params = MultiPipelinePlanRequestParameters(
                 self._moveit.moveit_py, request.planning_pipeline
             )
+            planning_params = params.multi_plan_request_parameters
+        for param in planning_params:
             if request.planning_time is not None:
-                for params in params.multi_plan_request_parameters:
-                    params.planning_time = request.planning_time
+                param.planning_time = request.planning_time
+            if request.planning_velocity_scaling_factor is not None:
+                param.max_velocity_scaling_factor = (
+                    request.planning_velocity_scaling_factor
+                )
+            if request.planning_acceleration_scaling_factor is not None:
+                param.max_acceleration_scaling_factor = (
+                    request.planning_acceleration_scaling_factor
+                )
 
         return planning_component, params
 
@@ -625,8 +720,10 @@ class PlanAndExecuteInterface(BaseInterface):
                 trajectory = self._post_process_trajectory(
                     plan_response.trajectory, request
                 )
-                # TODO: Maybe revalidate
-                # self._validate_trajectory(trajectory)
+                # TOTG and Ruckig may move waypoints away from the path that
+                # the planning pipeline validated. Always collision-check the
+                # exact trajectory that will be sent to the controller.
+                self._validate_trajectory(trajectory)
                 return trajectory
             except PlanningError as e:
                 self.log(
@@ -952,6 +1049,10 @@ class PlanAndExecuteInterface(BaseInterface):
                 concat_trajectory, request
             )
 
+        # Validate the exact concatenated trajectory after any final TOTG or
+        # Ruckig pass; post-processing can move intermediate waypoints.
+        self._validate_trajectory(concat_trajectory)
+
         if len(cache_kwargs) == 0:
             return concat_trajectory, None
 
@@ -1009,20 +1110,36 @@ class PlanAndExecuteInterface(BaseInterface):
                 "One of 'goal', 'goals', or 'request' must be provided"
             )
 
+        def plan_serialized() -> PlanResponseT:
+            # MoveItPy and its shared PlanningSceneMonitor can enter native
+            # planners and validators from different Python worker threads.
+            # Keep those operations single-threaded across both arms.
+            with self._moveit.planning_lock:
+                if isinstance(request, PlanRequest):
+                    return self._plan_impl(request, cancel_event=cancel_event)
+                if isinstance(request, ConcatPlanRequest):
+                    return self._plan_concat_impl(
+                        request, cancel_event=cancel_event
+                    )
+                raise TypeError(
+                    f"Unsupported planning request: {type(request)}"
+                )
+
         cancel_event = threading.Event()
         try:
-            if isinstance(request, PlanRequest):
-                return await asyncio.to_thread(
-                    self._plan_impl, request, cancel_event=cancel_event
-                )
-            elif isinstance(request, ConcatPlanRequest):
-                return await asyncio.to_thread(
-                    self._plan_concat_impl, request, cancel_event=cancel_event
-                )
+            return await asyncio.to_thread(plan_serialized)
         finally:
             cancel_event.set()
 
+    def _check_execution_shutdown(self, group_name: str) -> None:
+        requested = getattr(self, "_execution_shutdown_requested", None)
+        if requested is not None and requested.is_set():
+            raise ExecutionStoppedError(
+                "Intentional task shutdown requested", group_name=group_name
+            )
+
     async def _send_trajectory(self, trajectory: RobotTrajectory) -> None:
+        self._check_execution_shutdown(trajectory.joint_model_group_name)
         allowed_start_tolerance = self.param(
             "execution.allowed_start_tolerance"
         )
@@ -1033,6 +1150,10 @@ class PlanAndExecuteInterface(BaseInterface):
         allowed_duration_margin = self.param(
             "execution.allowed_duration_margin"
         )
+        result_delivery_grace = self.param("execution.result_delivery_grace")
+        result_recovery_velocity_tolerance = self.param(
+            "execution.result_recovery_velocity_tolerance"
+        )
         if allowed_duration_scaling < 1:
             raise ValueError(
                 "'execution.allowed_duration_scaling' parameter must be at least 1"
@@ -1040,6 +1161,15 @@ class PlanAndExecuteInterface(BaseInterface):
         if allowed_duration_margin < 0:
             raise ValueError(
                 "'execution.allowed_duration_margin' parameter must be at least 0"
+            )
+        if result_delivery_grace < 0:
+            raise ValueError(
+                "'execution.result_delivery_grace' parameter must be at least 0"
+            )
+        if result_recovery_velocity_tolerance < 0:
+            raise ValueError(
+                "'execution.result_recovery_velocity_tolerance' parameter "
+                "must be at least 0"
             )
 
         # Check if the robot is safe to execute
@@ -1071,6 +1201,32 @@ class PlanAndExecuteInterface(BaseInterface):
             trajectory.get_robot_trajectory_msg().joint_trajectory
         )
         try:
+            self._check_right_base_velocity(traj_msg)
+            if (measured := watchdog_replan_start.get()) is not None:
+                side = self.group_name.removesuffix("_manipulator")
+                expected = {
+                    f"{side}_{joint}": measured[f"{side}_{joint}"]
+                    for joint in JOINTS
+                }
+                validate_stopped_positions(
+                    expected,
+                    dict(
+                        zip(traj_msg.joint_names, traj_msg.points[0].positions)
+                    ),
+                )
+        except ValueError as exc:
+            raise ExecutionPreventedError(
+                str(exc), group_name=trajectory.joint_model_group_name
+            ) from exc
+        try:
+            self._check_execution_shutdown(trajectory.joint_model_group_name)
+            # Start-state and velocity checks can consume the last fresh
+            # sample's lifetime. Recheck the rig gate before submission.
+            if not self._safe_to_execute_condition():
+                raise NotSafeToExecuteError(
+                    "Not safe to execute at trajectory submission.",
+                    group_name=trajectory.joint_model_group_name,
+                )
             goal_handle = await self._execution_client.send_goal_async(
                 FollowJointTrajectory.Goal(
                     trajectory=traj_msg,
@@ -1086,16 +1242,77 @@ class PlanAndExecuteInterface(BaseInterface):
             assert self._execution_goal_handle is None
             self._execution_goal_handle = goal_handle
 
+        result_task = asyncio.create_task(
+            self._execution_client.get_result_async(goal_handle)
+        )
         try:
-            async with asyncio.timeout(allowed_duration):
-                result: FollowJointTrajectory.Result = await (
-                    self._execution_client.get_result_async(goal_handle)
+            try:
+                async with asyncio.timeout(allowed_duration):
+                    # Keep the ROS result request alive if only the local
+                    # execution deadline expires. That lets us distinguish a
+                    # robot that is still moving from a controller that has
+                    # already succeeded but whose result response is delayed.
+                    result: FollowJointTrajectory.Result = (
+                        await asyncio.shield(result_task)
+                    )
+            except TimeoutError:
+                if (
+                    goal_handle.status != GoalStatus.STATUS_SUCCEEDED
+                    or result_delivery_grace == 0
+                ):
+                    raise ExecutionInterruptedError(
+                        f"Allowed execution duration ({allowed_duration}) exceeded",
+                        group_name=trajectory.joint_model_group_name,
+                    )
+
+                self.log(
+                    "Controller reported trajectory success, but result delivery "
+                    f"exceeded the {allowed_duration:.3f}s execution window; "
+                    f"waiting up to {result_delivery_grace:.3f}s for the delayed "
+                    "result response",
+                    severity="WARN",
                 )
-        except TimeoutError:
-            raise ExecutionInterruptedError(
-                f"Allowed execution duration ({allowed_duration}) exceeded",
-                group_name=trajectory.joint_model_group_name,
-            )
+                try:
+                    async with asyncio.timeout(result_delivery_grace):
+                        result = await asyncio.shield(result_task)
+                except TimeoutError:
+                    if goal_handle.status != GoalStatus.STATUS_SUCCEEDED:
+                        raise ExecutionInterruptedError(
+                            "Controller result response was not delivered and "
+                            "the controller no longer reports SUCCEEDED after "
+                            f"the additional {result_delivery_grace}s grace period",
+                            group_name=trajectory.joint_model_group_name,
+                        )
+                    if not self._safe_to_execute_condition():
+                        raise ExecutionInterruptedError(
+                            "Controller result response was not delivered and "
+                            "the rig safety condition no longer permits recovery",
+                            group_name=trajectory.joint_model_group_name,
+                        )
+                    if not all_close_robot_states(
+                        self._moveit.get_current_state(),
+                        trajectory[len(trajectory) - 1],
+                        group_name=trajectory.joint_model_group_name,
+                        position_tolerance=allowed_end_tolerance,
+                        velocity_tolerance=result_recovery_velocity_tolerance,
+                    ):
+                        raise ExecutionInterruptedError(
+                            "Controller result response was not delivered and "
+                            "independent endpoint/stationary verification failed "
+                            f"after the additional {result_delivery_grace}s "
+                            "grace period",
+                            group_name=trajectory.joint_model_group_name,
+                        )
+
+                    self.log(
+                        "Controller result response remained unavailable after "
+                        f"{result_delivery_grace:.3f}s, but controller status is "
+                        "SUCCEEDED and live endpoint position/velocity verification "
+                        "passed; accepting the completed trajectory",
+                        severity="WARN",
+                    )
+                    result = FollowJointTrajectory.Result()
+                    result.error_code = FollowJointTrajectory.Result.SUCCESSFUL
         except ActionResultUnsuccessfulError as e:
             result = e.response.result
             if result.error_code == FollowJointTrajectory.Result.SUCCESSFUL:
@@ -1104,6 +1321,12 @@ class PlanAndExecuteInterface(BaseInterface):
                     group_name=trajectory.joint_model_group_name,
                 ) from e
         finally:
+            if not result_task.done():
+                result_task.cancel()
+                try:
+                    await result_task
+                except asyncio.CancelledError:
+                    pass
             with self._goal_handle_lock:
                 self._execution_goal_handle = None
 
@@ -1218,6 +1441,11 @@ class PlanAndExecuteInterface(BaseInterface):
     def _set_future(fut: asyncio.Future):
         if not fut.done():
             fut.set_result(None)
+
+    def watchdog_goal_snapshot(self):
+        """Distinguish no goal from a submission whose handle is not known."""
+        with self._execution_status_lock, self._goal_handle_lock:
+            return self._executing, self._execution_goal_handle
 
     def stop_execution(self):
         """Signal execution to stop; safe to call from any thread.

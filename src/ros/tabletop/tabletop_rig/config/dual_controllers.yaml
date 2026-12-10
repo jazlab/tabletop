@@ -179,7 +179,7 @@ left_scaled_joint_trajectory_controller:
       $(var left_tf_prefix)shoulder_pan_joint: { trajectory: 0.2, goal: 0.005 }
       $(var left_tf_prefix)shoulder_lift_joint: { trajectory: 0.2, goal: 0.005 }
       $(var left_tf_prefix)elbow_joint: { trajectory: 0.2, goal: 0.005 }
-      $(var left_tf_prefix)wrist_1_joint: { trajectory: 0.2, goal: 0.005 }
+      $(var left_tf_prefix)wrist_1_joint: { trajectory: 0.225, goal: 0.005 }
       $(var left_tf_prefix)wrist_2_joint: { trajectory: 0.2, goal: 0.005 }
       $(var left_tf_prefix)wrist_3_joint: { trajectory: 0.2, goal: 0.005 }
     speed_scaling_interface_name: $(var left_tf_prefix)speed_scaling/speed_scaling_factor

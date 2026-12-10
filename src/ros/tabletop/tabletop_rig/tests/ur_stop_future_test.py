@@ -71,6 +71,12 @@ def _make_ready(ur: URInterface) -> None:
 
 
 class TestStopFutureLifecycle:
+    def test_fatal_stop_supersedes_a_previously_successful_laser_stop(self):
+        ur = _make_ur()
+        ur._stop_future = _completed_stop_future(success=True)
+        ur.stop_program(force=True)
+        assert ur._stop_client.call_async.call_count == 1
+
     """stop_program() suppression and is_ready()-driven re-arming."""
 
     def test_first_stop_issues_request(self):
