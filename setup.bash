@@ -26,10 +26,6 @@ export RCUTILS_LOGGING_USE_STDOUT="${RCUTILS_LOGGING_USE_STDOUT:-1}"
 export RCUTILS_LOGGING_BUFFERED_STREAM="${RCUTILS_LOGGING_BUFFERED_STREAM:-0}"
 # export RCUTILS_COLORIZED_OUTPUT="${RCUTILS_COLORIZED_OUTPUT:-1}"
 
-# === Foxglove Bridge Configuration ===
-# Port for visualization bridge
-export FOXGLOVE_PORT="${FOXGLOVE_PORT:-8765}"
-
 # === Robot Network Configuration ===
 # UR5e robot IP addresses and reverse SSH tunnel IPs
 export ROBOT_IP="${ROBOT_IP:-192.168.13.20}"

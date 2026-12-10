@@ -15,9 +15,7 @@ for path in install/setup.bash build .venv.container/bin/python src/ros/modules;
     fi
 done
 if [[ $# == 0 ]]; then
-    for suite in tests src/ros/tabletop/tabletop_rig/tests src/ros/tabletop/tabletop_tasks/tests src/ros/tabletop/tabletop_unbag/test; do
-        if [[ -d "$repo/$suite" ]]; then set -- "$@" "$suite"; fi
-    done
+    set -- tests src/ros/tabletop/tabletop_rig/tests src/ros/tabletop/tabletop_tasks/tests src/ros/tabletop/tabletop_unbag/test
 fi
 # The installed ROS overlay uses absolute /tabletop symlinks. Resolve those
 # against review sources, using only prebuilt dependencies from the rig.

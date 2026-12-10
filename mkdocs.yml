@@ -104,7 +104,18 @@ nav:
   - Guide:
       - CLI & Tooling: guide/cli.md
       - Configuration: guide/configuration.md
+      - Rig Reliability Checkpoint: guide/rig-reliability-checkpoint.md
+      - November Reliability Checkpoint: guide/november-reliability-checkpoint.md
+      - Offline Session Export: guide/offline-export.md
       - Tasks & Experiments: guide/tasks.md
+      - Pupil-corrected gaze calibration: guide/pupil-corrected-gaze.md
+      - Capture and export integrity: guide/scientific-integrity.md
+      - Manipulation Reliability: guide/manipulation-reliability.md
+      - Peripheral Capture & Diagnostics: guide/peripheral-capture.md
+      - I/O Check Dashboard: guide/io-dashboard.md
+      - TTL Sync Dashboard: guide/ttl-dashboard.md
+      - Session Health Dashboard: guide/session-dashboard.md
+      - noVNC Workspace Layout: guide/novnc-layout.md
       - Hardware & Safety: guide/hardware.md
       - Troubleshooting: guide/troubleshooting.md
   - API Reference:
