@@ -1,0 +1,6 @@
+# Recorder-created session directory name, not a path.
+string session_name
+bool start
+---
+bool success
+string message

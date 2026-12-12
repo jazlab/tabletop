@@ -56,6 +56,7 @@ class TrialSpec:
     object_pose: PoseStamped = dataclasses.field(default_factory=PoseStamped)
     arm: Literal["left", "right", "both"] = "both"
     occlude: bool = False
+    retry_of_trial_number: int | None = None
 
 
 @dataclasses.dataclass
@@ -104,7 +105,21 @@ class BaseTrialGenerator(LoggerMixin, metaclass=ABCMeta):
             commander: Commander instance for robot interaction.
         """
         self._commander = commander
+        self._next_trial_number = 0
         self._logger = commander.get_logger().get_child(name)
+
+    def _allocate_trial_number(self) -> int:
+        value = self._next_trial_number
+        self._next_trial_number += 1
+        return value
+
+    def _retry_spec(self, trial_spec: TrialSpec) -> TrialSpec:
+        # Retry the condition, not its already finalized trial identity.
+        return dataclasses.replace(
+            trial_spec,
+            trial_number=self._allocate_trial_number(),
+            retry_of_trial_number=trial_spec.trial_number,
+        )
 
     def get_logger(self) -> RcutilsLogger:
         """Get the logger instance.

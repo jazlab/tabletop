@@ -50,9 +50,17 @@ setup(
             "mock_dashboard_client = tabletop_rig.nodes.mock_dashboard_client:main",
             "mock_robot_state_helper = tabletop_rig.nodes.mock_robot_state_helper:main",
             "eyelink = tabletop_rig.nodes.eyelink:main",
+            "gaze_preview = tabletop_rig.nodes.gaze_preview:main",
             "flic = tabletop_rig.nodes.flic:main",
+            "flic_smash_test = tabletop_rig.nodes.flic_smash_test:main",
             "system_check = tabletop_rig.nodes.system_check:main",
+            "io_dashboard = tabletop_rig.nodes.io_dashboard:main",
+            "ttl_dashboard = tabletop_rig.nodes.ttl_dashboard:main",
+            "session_dashboard = tabletop_rig.nodes.session_dashboard:main",
             "rosbag_to_csv = tabletop_rig.utils.rosbag:main",
+            "diagnostic_rosbag_recorder = "
+            "tabletop_rig.utils.diagnostic_rosbag_recorder:main",
+            "session_integrity = tabletop_rig.utils.session_integrity:main",
         ],
     },
 )

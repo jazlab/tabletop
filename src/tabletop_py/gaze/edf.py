@@ -34,6 +34,7 @@ import argparse
 import io
 import logging
 import os
+import re
 import subprocess
 from typing import Iterable, Optional
 
@@ -44,7 +45,11 @@ logger = logging.getLogger(__name__)
 
 
 def edf_to_asc(
-    path: str, cli_args: Iterable[str], output_dir: Optional[str] = None
+    path: str,
+    cli_args: Iterable[str],
+    output_dir: Optional[str] = None,
+    *,
+    summary: dict | None = None,
 ) -> str:
     """Convert the EDF file to ASC format.
 
@@ -75,15 +80,29 @@ def edf_to_asc(
 
     result = subprocess.run(cmd, check=False, capture_output=True, text=True)
 
-    if "converted successfully" not in result.stdout.lower():
-        raise RuntimeError(f"Failed to convert EDF to ASC: {result.stdout}")
+    # The Linux vendor binary can return 255 for BOTH success and corrupt input.
+    # Require its explicit success message and audit the SDK's sample count.
+    success = re.search(
+        r"^Converted successfully\s*:(.*)$", result.stdout, re.I | re.M
+    )
+    if not success:
+        raise RuntimeError(
+            f"Failed to convert EDF to ASC: {result.stdout[-500:]} {result.stderr[-500:]}"
+        )
+    reported = re.search(r"(\d+)\s+samples?\b", success[1], re.I)
+    if summary is not None and reported:
+        summary["samples"] = int(reported[1])
 
     basename = os.path.splitext(os.path.basename(path))[0]
     return os.path.join(output_dir, f"{basename}.asc")
 
 
 def asc_to_df(
-    path: str, input_mapping: Optional[dict[int, int]] = None
+    path: str,
+    input_mapping: Optional[dict[int, int]] = None,
+    *,
+    sync_mask: int = 0x20,
+    active_low: bool = True,
 ) -> pd.DataFrame:
     """
     Read an EyeLink ASC file and return a DataFrame.
@@ -91,7 +110,8 @@ def asc_to_df(
     Args:
         path (str): The path to the EyeLink ASC file.
         input_mapping (dict): A dictionary mapping input values to new values.
-            The default mapping is {255: 1, 247: 0}.
+            The CLI default mapping is {127: 1, 95: 0}, matching the current
+            rig's active-low EyeLink status-pin-12 sync input.
 
     Returns:
         DataFrame: The DataFrame containing the processed data.
@@ -103,9 +123,12 @@ def asc_to_df(
     df = pd.read_csv(
         io.StringIO("\n".join(file_text)),
         sep=r"\s+",
+        # edf2asc -s emits numeric sample rows, not a column-name header.
+        # Pandas' inferred header otherwise consumes the first real sample.
+        header=None,
         index_col=False,
         na_values=["."],
-        on_bad_lines="warn",
+        on_bad_lines="error",
     )
 
     if df.shape[1] == 5:
@@ -136,9 +159,18 @@ def asc_to_df(
         )
 
     # Start time at 0 and convert to seconds
+    df["tracker_time_ms"] = df["time"]
     df["time"] = (df["time"] - df["time"][0]) / 1000.0
 
-    # Replace input values
+    # Preserve the acquisition byte even when legacy users remap 'input'.
+    # Missing bytes are unknown, never an asserted TTL.
+    if not 0 < sync_mask <= 255 or sync_mask & (sync_mask - 1):
+        raise ValueError("sync_mask must select exactly one input bit")
+    raw = df["input"].astype(
+        "UInt16"
+    )  # Other EyeLink setups can expose a full input word.
+    df["input_raw"] = raw
+    df["sync_active"] = (raw & sync_mask).eq(0 if active_low else sync_mask)
     if input_mapping is not None:
         df["input"] = df["input"].replace(input_mapping)
 
@@ -152,6 +184,8 @@ def edf_to_csv(
     input_mapping: Optional[dict[int, int]] = None,
     output_path: Optional[str] = None,
     keep_asc: bool = False,
+    sync_mask: int = 0x20,
+    active_low: bool = True,
 ) -> str:
     """
     Convert an EDF file to a CSV file.
@@ -163,13 +197,22 @@ def edf_to_csv(
     if output_path is None:
         output_path = os.path.splitext(edf_path)[0] + ".csv"
 
-    output_dir = os.path.dirname(output_path)
+    output_dir = os.path.dirname(os.path.abspath(output_path))
 
     logger.info(f"Converting {edf_path} to asc")
-    asc_path = edf_to_asc(edf_path, edf2asc_args, output_dir=output_dir)
+    summary = {}
+    asc_path = edf_to_asc(
+        edf_path, edf2asc_args, output_dir=output_dir, summary=summary
+    )
 
     logger.info(f"Converting {asc_path} to DataFrame")
-    df = asc_to_df(asc_path, input_mapping)
+    df = asc_to_df(
+        asc_path, input_mapping, sync_mask=sync_mask, active_low=active_low
+    )
+    if "samples" in summary and summary["samples"] != len(df):
+        raise ValueError(
+            f"Decoded EDF reports {summary['samples']} samples but parsed {len(df)} rows"
+        )
 
     logger.info(f"Saving DataFrame to {output_path}")
     df.to_csv(output_path, index=False)
@@ -209,7 +252,7 @@ def main(args=None):
         "--input-mapping",
         type=str,
         nargs="+",
-        default=["255:1", "247:0"],
+        default=["127:1", "95:0"],
         help="The input mapping to pass to the asc_to_df command. Format: 'key:value'.",
     )
     parser.add_argument(
@@ -223,6 +266,13 @@ def main(args=None):
         "--keep-asc",
         action="store_true",
         help="Keep the ASC file after conversion. If not provided, the ASC file will be deleted.",
+    )
+    parser.add_argument("--sync-mask", type=lambda v: int(v, 0), default=0x20)
+    parser.add_argument(
+        "--active-high",
+        dest="active_low",
+        action="store_false",
+        help="Pulse active on electrical high (rig default: active-low).",
     )
     args = parser.parse_args(args)
 

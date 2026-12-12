@@ -39,6 +39,26 @@ The system is layered. Each layer only reaches *down*:
 All containers share `network_mode: host` and `ipc: host`, so every ROS
 node sees every other node regardless of which container it runs in.
 
+### From devices to a dataset
+
+The FLIR, OptiTrack, EyeLink, UR and Teensy drivers publish their own ROS
+streams. Flic and the task publish behavioral events. The recorder subscribes
+to selected topics and writes split MCAPs. RViz and the noVNC dashboards
+are separate consumers: neither has to render a frame for it to be recorded.
+
+- **Trial identity:** ordered and random foraging share one scheduler in
+  `tabletop_tasks/trial_generators/alternating.py`. Each policy chooses its own object
+  and pose. The scheduler handles outstanding trials, arm feedback and retry
+  numbering. Motion execution and interlocks remain in the Commander.
+- **Live loss reporting:** the session dashboard filters recorder logs by
+  publisher and session time; `tabletop_rig/source_loss.py` accounts for
+  cumulative counters and resets. This is a live estimate, not proof of what
+  was written to disk.
+- **Offline verification:** `tt-export` compares per-topic counts against the
+  MCAP inventory, runs camera grouping and stream audits, then publishes
+  `export_complete.json`. Completion means the export pipeline finished; read
+  the audit reports to determine whether the original acquisition had gaps.
+
 ## 2. Infrastructure Layer
 
 ### 2.1 Environment flow
@@ -75,7 +95,7 @@ tt-compose ──▶ docker compose (compose.yaml reads .env for devices,
 | `host/tt-build` | host | `tt-env-gen` then `docker compose run --rm builder tt-build "$@"` |
 | `host/tt-attach` | host | `tt-env-gen` then `docker compose run --rm <svc> [/entrypoint.sh] bash` (or `exec` with `-e`); does **not** start the service |
 | `host/tt-flir-reset` | host | `tt-env-gen` → stop flir svc → reload udev → `docker compose run --rm flir tt-launch flir_no_sync factory_reset:=true` → restart |
-| `container/tt-build` | container | dispatches on `<colcon\|microros\|foxglove>`: colcon (`uv sync` + `colcon build`), microros (PlatformIO `pio run`), foxglove (`npm run package` → `.foxe` to `$TABLETOP_DIR` or `-o` path) |
+| `container/tt-build` | container | builds the ROS workspace with colcon or the Teensy firmware with PlatformIO |
 | `container/tt-launch` | container | case-routes to `ros2 launch <pkg> <name>.launch.py`, sets per-target `ROS_LOG_DIR` |
 | `container/tt-kill-ros` | container | `pkill -f ros` |
 | `common/tt-clean` | both | `rm -rf` of build/install/log/cache dirs by flag |
@@ -97,8 +117,8 @@ scripts; it is documented as Ubuntu 24.04 procedures in
 | `eyelink` / `eyelink-sim` | real / sim | `tt-launch eyelink simulate:=…` | bags mount |
 | `flir` | real | `tt-launch flir_synchronized` | `$FLIR_DEV_0..5` USB devices |
 | `optitrack` | real | `tt-launch optitrack` | |
-| `rviz`, `foxglove` | real, sim | `tt-launch rviz\|foxglove` | rviz renders to noVNC display |
-| `novnc` | real, sim | X11+VNC server | browse to `localhost:<NOVNC_PORT>/vnc.html` |
+| `rviz` | rviz-manual | `tt-launch rviz` | optional full rig view on the noVNC desktop |
+| `novnc` | real, sim | Authenticated TLS X11+VNC server | browse to `https://localhost:<NOVNC_PORT>/vnc.html` |
 | `builder` | builder | — (set at run time) | privileged, `/dev`, platformio cache volume; target of host `tt-build` |
 | `dev` | dev | `sleep infinity` | the Dev Container; everything mounted |
 
@@ -349,7 +369,7 @@ image files:
 | Converter | Invocation | Notes |
 | --- | --- | --- |
 | `tabletop_unbag` (`unbag`) | `ros2 run tabletop_unbag unbag BAG_DIR` | Current tool. Standalone C++: no Python/pandas at runtime, multithreaded, streaming (bounded memory), resumable. CSV is byte-identical to the legacy Python output (one intentional difference: fixed-size primitive arrays are expanded to indexed columns). |
-| `tabletop_rig/utils/rosbag.py` (`rosbag_to_csv`) | `ros2 run tabletop_rig rosbag_to_csv` | **Legacy.** The Python version `unbag` was ported from; its `tt-launch` target was removed and it is slated for retirement (Wave 2 — gaze calibration to use `tabletop_unbag`; see `fix-plan.md`). |
+| `tabletop_rig/utils/rosbag.py` (`rosbag_to_csv`) | retired CLI | Legacy Python helpers are deprecated and do not validate recorded schemas. Use [`tt-export`](guide/offline-export.md); calibration consumes previously exported CSVs. |
 
 `unbag` routes each message type to a *handler* (CSV catch-all, image decode via
 cv_bridge), reading the CDR payload generically with

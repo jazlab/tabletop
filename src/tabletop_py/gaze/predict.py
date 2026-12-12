@@ -1,4 +1,4 @@
-"""Inference and evaluation for trained gaze estimation models.
+"""Deprecated legacy inference. For new studies use gaze.pupil_corrected.
 
 This module provides inference functions for making predictions with
 trained gaze estimation models and computing evaluation metrics.
@@ -33,6 +33,7 @@ import torch.nn as nn
 import yaml
 from torcheval.metrics.functional import mean_squared_error, r2_score
 
+from tabletop_py.gaze.legacy_outputs import prediction_path
 from tabletop_py.gaze.utils import (
     configure_torch_dtype,
     init_criterion,
@@ -66,7 +67,7 @@ def evaluate(
         - "loss": Average loss over dataloader.
         - "mse": Mean squared error (averaged across dimensions).
         - "raw_mse": Per-dimension MSE (shape: [3]).
-        - "rmse": Root mean squared error (averaged).
+        - "rmse": 3D Euclidean RMSE in target units (not mean axis RMSE).
         - "raw_rmse": Per-dimension RMSE (shape: [3]).
         - "mae": Mean absolute error (averaged).
         - "raw_mae": Per-dimension MAE (shape: [3]).
@@ -103,7 +104,7 @@ def evaluate(
             preds, targets, multioutput="uniform_average"
         ).item()
         raw_rmse = torch.sqrt(raw_mse)
-        rmse = raw_rmse.mean().item()
+        rmse = torch.sqrt(raw_mse.sum()).item()
         raw_mae = torch.abs(error).mean(dim=0)
         mae = raw_mae.mean().item()
         raw_r2 = r2_score(preds, targets, multioutput="raw_values")
@@ -111,8 +112,7 @@ def evaluate(
 
         sanity_raw_mse = torch.square(error).mean(dim=0)
         sanity_mse = sanity_raw_mse.mean().item()
-        sanity_raw_rmse = torch.sqrt(sanity_raw_mse)
-        sanity_rmse = sanity_raw_rmse.mean().item()
+        sanity_rmse = torch.sqrt(error.square().sum(dim=1).mean()).item()
 
         assert np.isclose(sanity_mse, mse), (
             f"sanity_mse={sanity_mse:.4f}, mse={mse:.4f}"
@@ -141,7 +141,7 @@ def predict(
     config: Mapping[str, Any] | os.PathLike | str,
     visualize: bool = False,
 ) -> dict[str, Any]:
-    """Run full prediction pipeline on test data.
+    """Predict all rows; this is not a held-out test unless the input is independently held out.
 
     Loads a trained model and evaluates it on preprocessed test data,
     saving predictions and optionally visualizing results.
@@ -194,7 +194,7 @@ def predict(
 
     # Print test results
     logger.info(
-        f"Test results | "
+        f"All-row predictions (not a held-out score) | "
         f"Loss: {results['loss']:.6f}, "
         f"MSE: {results['mse']:.6f}, "
         f"RMSE: {results['rmse']:.6f}, "
@@ -202,7 +202,7 @@ def predict(
         f"R2: {results['r2']:.6f}"
     )
     logger.info(
-        f"Test results (raw values) | "
+        f"All-row results (per axis) | "
         f"MSE: {results['raw_mse']}, "
         f"RMSE: {results['raw_rmse']}, "
         f"MAE: {results['raw_mae']}, "
@@ -224,7 +224,9 @@ def predict(
         ],  # type: ignore
     )
     df.to_csv(
-        os.path.join(session_dir, config["predictions"]["filename"]),
+        prediction_path(
+            session_dir, config["predictions"]["filename"], held_out=False
+        ),
         index=False,
     )
 
@@ -232,7 +234,7 @@ def predict(
         from tabletop_py.gaze.visualize import animate_3d_dots
 
         title = (
-            f"Gaze Test Set Prediction\n"
+            f"Gaze All-Row Prediction (not held out)\n"
             f"(RMSE={results['rmse']:.4f}, MAE={results['mae']:.4f})"
         )
         animate_3d_dots(
@@ -240,7 +242,7 @@ def predict(
             title=title,
             freq=config["eyelink_freq"],
             **config["visualize"]["animate_3d_dots"],
-            save_path=os.path.join(session_dir, "predictions.mp4"),
+            save_path=os.path.join(session_dir, "all_rows_predictions.mp4"),
         )
 
     return results
@@ -253,7 +255,12 @@ def main(args=None):
         level=logging.INFO, format="%(levelname)s - %(message)s"
     )
 
-    parser = argparse.ArgumentParser(description="Train gaze estimation model")
+    logger.warning(
+        "Deprecated legacy predictor: all rows, not a held-out score. Use tt-gaze-fit-pupil for new studies."
+    )
+    parser = argparse.ArgumentParser(
+        description="Predict gaze on all input rows (legacy)"
+    )
     parser.add_argument(
         "-d",
         "--session-dir",

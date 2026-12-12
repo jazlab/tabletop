@@ -10,9 +10,11 @@
 //   Publisher : teensy/log     -- std_msgs/msg/String, RELIABLE, human-readable diagnostics
 //   Service   : teensy/ping              -- tabletop_interfaces/srv/Ping
 //   Service   : teensy/set_arm_lock      -- tabletop_interfaces/srv/SetArmLock
+//   Service   : teensy/set_buzzer        -- tabletop_interfaces/srv/SetBuzzer
 //   Service   : teensy/set_smartglass    -- tabletop_interfaces/srv/SetSmartglass
 //   Service   : teensy/set_reward        -- tabletop_interfaces/srv/SetReward
 //   Service   : teensy/set_solenoid      -- tabletop_interfaces/srv/SetSolenoid
+//   Service   : teensy/set_sync_pulses   -- tabletop_interfaces/srv/SetSyncPulses
 //
 // Main-loop cadence:
 //   loop() drives an rclc_executor handling timers and service callbacks.
@@ -29,6 +31,7 @@
 #include <micro_ros_platformio.h>
 #include <micro_ros_utilities/string_utilities.h>
 #include <micro_ros_utilities/type_utilities.h>
+#include <rcl/error_handling.h>
 #include <rcl/rcl.h>
 #include <rclc/executor.h>
 #include <rclc/rclc.h>
@@ -36,13 +39,17 @@
 #include <tabletop_interfaces/msg/teensy_sensor.h>
 #include <tabletop_interfaces/srv/ping.h>
 #include <tabletop_interfaces/srv/set_arm_lock.h>
+#include <tabletop_interfaces/srv/set_buzzer.h>
 #include <tabletop_interfaces/srv/set_reward.h>
 #include <tabletop_interfaces/srv/set_smartglass.h>
 #include <tabletop_interfaces/srv/set_solenoid.h>
+#include <tabletop_interfaces/srv/set_sync_pulses.h>
 #include <atomic.h>
 
 #include "core_pins.h"
+#include "laser_qualification.h"
 #include "rmw/qos_profiles.h"
+#include "rmw_microxrcedds_c/config.h"
 #include "rmw_microros/time_sync.h"
 
 // Guard: this firmware is only built with Arduino serial transport.
@@ -71,7 +78,7 @@
 // REWARD_CONTROL_PIN: opens the juice reward solenoid (HIGH = dispensing)
 #define REWARD_CONTROL_PIN 26
 // SYNC_PULSE_CONTROL_PIN: sync pulse to recording equipment (HIGH during pulse)
-#define SYNC_PULSE_CONTROL_PIN 0
+#define SYNC_PULSE_CONTROL_PIN 31
 // SOLENOID_CONTROL_PIN: auxiliary solenoid; mirrors sync pulse when is_solenoid_active
 #define SOLENOID_CONTROL_PIN 12
 // CAMERA_TRIGGER_CONTROL_PIN: 50% duty square wave at CAMERA_TRIGGER_FPS to FLIR cameras
@@ -80,14 +87,36 @@
 // SAFETY_LASER_STATE_PIN: safety laser photodetector (HIGH = beam broken, danger state)
 #define SAFETY_LASER_STATE_PIN 25
 // LEFT_ARM_LOCK_STATE_PIN: left arm restraint feedback (LOW = arm seated/locked)
-// Pin 38 is intentional: pin 36 is occupied by BUTTON_STATE_PIN (see below),
-// so this feedback line stays on 38. Do not move it back to 36.
-#define LEFT_ARM_LOCK_STATE_PIN 38
+// The rig's left-hand sensor is wired to pin 36. Standard firmware reserves
+// this pin exclusively for left-arm feedback.
+#define LEFT_ARM_LOCK_STATE_PIN 36
 // RIGHT_ARM_LOCK_STATE_PIN: right arm restraint feedback (LOW = arm seated/locked)
 #define RIGHT_ARM_LOCK_STATE_PIN 39
-// BUTTON_STATE_PIN: subject response button (LOW = pressed, active-low with INPUT_PULLUP)
-// Note: pin 36 is used here; the left arm lock feedback therefore stays on pin 38.
-#define BUTTON_STATE_PIN 36
+// BUTTON_STATE_PIN: optional subject response button (LOW = pressed). The wired
+// response input is disabled in standard firmware so pin 36 belongs only to the
+// left-arm sensor. tt-build microros --button-pin <pin> defines BUTTON_STATE_PIN
+// for a temporary response/smash-test build.
+#ifdef BUTTON_STATE_PIN
+#define BUTTON_INPUT_ENABLED 1
+#else
+#define BUTTON_INPUT_ENABLED 0
+// Sentinel used only in preprocessor comparisons; hardware access is guarded by
+// BUTTON_INPUT_ENABLED.
+#define BUTTON_STATE_PIN 255
+#endif
+// A temporary response-button build may share either arm-feedback pin. The
+// response button owns that interrupt and the corresponding arm feedback is
+// forced to the fail-safe "unlocked" state.
+#if BUTTON_INPUT_ENABLED && BUTTON_STATE_PIN == LEFT_ARM_LOCK_STATE_PIN
+#define BUTTON_SHARES_LEFT_ARM_LOCK_PIN 1
+#else
+#define BUTTON_SHARES_LEFT_ARM_LOCK_PIN 0
+#endif
+#if BUTTON_INPUT_ENABLED && BUTTON_STATE_PIN == RIGHT_ARM_LOCK_STATE_PIN
+#define BUTTON_SHARES_RIGHT_ARM_LOCK_PIN 1
+#else
+#define BUTTON_SHARES_RIGHT_ARM_LOCK_PIN 0
+#endif
 // LEFT_GLOVE_STATE_PINS: 10-bit ADC inputs for left-hand glove pressure sensors (A0-A4)
 static const uint8_t LEFT_GLOVE_STATE_PINS[] = { A0, A1, A2, A3, A4 };
 // RIGHT_GLOVE_STATE_PINS: 10-bit ADC inputs for right-hand glove pressure sensors (A5-A9)
@@ -137,12 +166,25 @@ static const micro_ros_utilities_memory_conf_t memory_conf = { 100, 5, 5, NULL, 
 #define PING_SRV_NAME "~/ping"
 // SET_ARM_LOCK_SRV_NAME: lock/release arm restraints and trigger buzzer on unlock
 #define SET_ARM_LOCK_SRV_NAME "~/set_arm_lock"
+// SET_BUZZER_SRV_NAME: pulse either hand buzzer without changing an arm lock
+#define SET_BUZZER_SRV_NAME "~/set_buzzer"
 // SET_SMARTGLASS_SRV_NAME: reveal (transparent) or occlude the smartglass pane
 #define SET_SMARTGLASS_SRV_NAME "~/set_smartglass"
 // SET_REWARD_SRV_NAME: open juice solenoid for a caller-specified duration
 #define SET_REWARD_SRV_NAME "~/set_reward"
 // SET_SOLENOID_SRV_NAME: arm/disarm auxiliary solenoid (follows sync pulse when armed)
 #define SET_SOLENOID_SRV_NAME "~/set_solenoid"
+// SET_SYNC_PULSES_SRV_NAME: enable/disable the experiment reference TTL generator
+#define SET_SYNC_PULSES_SRV_NAME "~/set_sync_pulses"
+
+// Keep the statically allocated micro-ROS entity pools and executor capacity in
+// lockstep with the entities initialized below. One spare service slot is
+// configured in colcon.meta, but every firmware service must fit at build time.
+#define ROS_SERVICE_COUNT 7
+#define ROS_TIMER_COUNT 8
+#define EXECUTOR_HANDLE_COUNT (ROS_SERVICE_COUNT + ROS_TIMER_COUNT)
+static_assert(RMW_UXRCE_MAX_SERVICES >= ROS_SERVICE_COUNT,
+              "Increase RMW_UXRCE_MAX_SERVICES in colcon.meta when adding a firmware service");
 
 // =============================================================================
 // Timing and execution parameters
@@ -154,12 +196,22 @@ static const micro_ros_utilities_memory_conf_t memory_conf = { 100, 5, 5, NULL, 
 #define AGENT_RECONNECT_TIMEOUT_MS 20
 // EXECUTOR_SPIN_TIMEOUT_MS: max time rclc_executor_spin_some() may block per loop iteration
 #define EXECUTOR_SPIN_TIMEOUT_MS 50
-// AGENT_SYNC_PERIOD_MS: how often ROS time is re-synchronized in AGENT_CONNECTED state
-#define AGENT_SYNC_PERIOD_MS 200
-// AGENT_SYNC_TIMEOUT_MS: per-call timeout for rmw_uros_sync_session()
-#define AGENT_SYNC_TIMEOUT_MS 1
-// AGENT_SYNC_MAX_RETRIES: consecutive sync failures before triggering disconnection
-#define AGENT_SYNC_MAX_RETRIES 3
+// AGENT_LIVENESS_PERIOD_MS: how often a connected client verifies that the
+// agent still answers. This follows the upstream micro-ROS reconnection
+// example instead of using clock synchronization as a liveness probe.
+#define AGENT_LIVENESS_PERIOD_MS 200
+// AGENT_LIVENESS_TIMEOUT_MS: per-attempt timeout for the connected-session ping.
+// One millisecond (the old time-sync timeout) is too short for a reliable USB
+// serial liveness decision under host scheduling jitter.
+#define AGENT_LIVENESS_TIMEOUT_MS 100
+// AGENT_LIVENESS_MAX_RETRIES: consecutive missed pings before reconnecting.
+#define AGENT_LIVENESS_MAX_RETRIES 3
+// AGENT_SYNC_PERIOD_MS: clock maintenance is independent of liveness. A failed
+// resync leaves the last valid offset in place and is retried later.
+#define AGENT_SYNC_PERIOD_MS 10000
+// AGENT_SYNC_TIMEOUT_MS: bounded clock-maintenance timeout. Initial session
+// synchronization still uses 1000 ms in init_client().
+#define AGENT_SYNC_TIMEOUT_MS 10
 // SENSOR_PERIOD_MS: sensor_timer period; sets publish rate to ~100 Hz
 #define SENSOR_PERIOD_MS 10
 // SYNC_PULSE_BASE_PERIOD_MS: nominal inter-pulse interval (~1 s)
@@ -171,24 +223,23 @@ static const micro_ros_utilities_memory_conf_t memory_conf = { 100, 5, 5, NULL, 
 #define SYNC_PULSE_DURATION_MS 100
 // ARM_BUZZER_DURATION_MS: how long the unlock buzzer sounds after a release command
 #define ARM_BUZZER_DURATION_MS 1000
-// Per-sensor debounce delays: the minimum quiet time (no new edge) before a pin
-// transition is treated as a settled event. Each input gets its own knob so the
-// delay can be matched to that sensor's physical bounce: an optical safety-laser
-// gate bounces far less than a mechanical pushbutton or arm-lock contact. Both
-// arm-lock inputs share one value. The delay MUST exceed the worst-case bounce
-// of its sensor -- it is what rejects the rapid edges within a single
-// activation, both when latching the onset timestamp in the ISR and when
-// resampling the debounced state in the timer. These are starting points and
-// need bench confirmation against measured bounce on the real rig.
-// SAFETY_LASER_DEBOUNCE_DELAY_MS: quiet time for the safety-laser gate (optical)
-#define SAFETY_LASER_DEBOUNCE_DELAY_MS 1
+// Mechanical-input debounce delays: minimum quiet time before a pin transition
+// is treated as settled. These must exceed the measured contact bounce; both
+// arm-lock inputs share one value.
+// SAFETY_LASER_BREAK_QUALIFICATION_MS: the beam-broken level must remain
+// continuously active for this long before it is published as unsafe. The
+// default is selected from on-rig Smartglass interference testing. PlatformIO's
+// PLATFORMIO_BUILD_FLAGS may override it while sweeping candidate values.
+#ifndef SAFETY_LASER_BREAK_QUALIFICATION_MS
+#define SAFETY_LASER_BREAK_QUALIFICATION_MS 1
+#endif
 // BUTTON_DEBOUNCE_DELAY_MS: quiet time for the response button (mechanical)
 #define BUTTON_DEBOUNCE_DELAY_MS 5
 // ARM_LOCK_DEBOUNCE_DELAY_MS: quiet time for each arm-lock input (mechanical)
 #define ARM_LOCK_DEBOUNCE_DELAY_MS 5
 // *_DEBOUNCE_DELAY_US: the above in microseconds, for comparison against the raw
 // micros() timestamps latched in the sensor ISRs and the sensor timer.
-#define SAFETY_LASER_DEBOUNCE_DELAY_US (SAFETY_LASER_DEBOUNCE_DELAY_MS * 1000UL)
+#define SAFETY_LASER_BREAK_QUALIFICATION_US (SAFETY_LASER_BREAK_QUALIFICATION_MS * 1000UL)
 #define BUTTON_DEBOUNCE_DELAY_US (BUTTON_DEBOUNCE_DELAY_MS * 1000UL)
 #define ARM_LOCK_DEBOUNCE_DELAY_US (ARM_LOCK_DEBOUNCE_DELAY_MS * 1000UL)
 // CAMERA_TRIGGER_FPS: target frame rate for the FLIR cameras
@@ -221,9 +272,11 @@ rcl_publisher_t log_publisher;
 // --- Services ---
 rcl_service_t ping_service;
 rcl_service_t set_arm_lock_service;
+rcl_service_t set_buzzer_service;
 rcl_service_t set_smartglass_service;
 rcl_service_t set_reward_service;
 rcl_service_t set_solenoid_service;
+rcl_service_t set_sync_pulses_service;
 
 // Hardware (PIT) timer for the camera exposure trigger. This is
 // intentionally not an rcl timer: it must stay immune to micro-ROS
@@ -237,10 +290,14 @@ rcl_timer_t sync_pulse_base_timer;
 rcl_timer_t sync_pulse_start_timer;
 // sync_pulse_end_timer: one-shot; lowers pulse after SYNC_PULSE_DURATION_MS
 rcl_timer_t sync_pulse_end_timer;
+// sync_pulses_duration_timer: one-shot; ends a bounded dashboard test
+rcl_timer_t sync_pulses_duration_timer;
 // sensor_timer: repeating 10 ms; drives the 100 Hz TeensySensor publish loop
 rcl_timer_t sensor_timer;
 // reward_timer: one-shot; closes the reward solenoid after the requested duration
 rcl_timer_t reward_timer;
+// smartglass_timer: one-shot; restores state after a temporary change
+rcl_timer_t smartglass_timer;
 // arm_buzzer_timer: one-shot; silences the unlock buzzer after ARM_BUZZER_DURATION_MS
 rcl_timer_t arm_buzzer_timer;
 
@@ -264,6 +321,8 @@ tabletop_interfaces__srv__Ping_Request ping_request;
 tabletop_interfaces__srv__Ping_Response ping_response;
 tabletop_interfaces__srv__SetArmLock_Request set_arm_lock_request;
 tabletop_interfaces__srv__SetArmLock_Response set_arm_lock_response;
+tabletop_interfaces__srv__SetBuzzer_Request set_buzzer_request;
+tabletop_interfaces__srv__SetBuzzer_Response set_buzzer_response;
 tabletop_interfaces__srv__SetSmartglass_Request set_smartglass_request;
 tabletop_interfaces__srv__SetSmartglass_Response set_smartglass_response;
 tabletop_interfaces__srv__SetReward_Request set_reward_request;
@@ -271,9 +330,11 @@ tabletop_interfaces__srv__SetReward_Response set_reward_response;
 tabletop_interfaces__srv__SetSolenoid_Request set_solenoid_request;
 tabletop_interfaces__srv__SetSolenoid_Response set_solenoid_response;
 
+tabletop_interfaces__srv__SetSyncPulses_Request set_sync_pulses_request;
+tabletop_interfaces__srv__SetSyncPulses_Response set_sync_pulses_response;
 // State tracking
-// agent_sync_retries: counts consecutive failed rmw_uros_sync_session() calls
-uint8_t agent_sync_retries;
+// agent_liveness_retries: counts consecutive failed connected-session pings.
+uint8_t agent_liveness_retries;
 
 // agent_state machine used by loop():
 //   WAITING_AGENT      -- probing for micro-ROS agent; builtin LED steady ON
@@ -295,6 +356,8 @@ enum agent_states
 bool is_reward_active;
 // is_smartglass_revealed: true while SMARTGLASS_CONTROL_PIN is HIGH (pane transparent)
 bool is_smartglass_revealed;
+// smartglass_restore_state: state restored when smartglass_timer expires
+bool smartglass_restore_state;
 // is_solenoid_active: true when SOLENOID_CONTROL_PIN should follow the sync pulse
 bool is_solenoid_active;
 
@@ -303,6 +366,8 @@ bool is_solenoid_active;
 bool sync_pulse_state;
 // sync_pulse_last_time_on/off: ROS timestamps of the most recent rising/falling edges
 builtin_interfaces__msg__Time sync_pulse_last_time_on;
+// sync_pulses_enabled: generator gate; false at boot and outside task execution
+bool sync_pulses_enabled;
 builtin_interfaces__msg__Time sync_pulse_last_time_off;
 
 // --- ISR/timer-shared sensor debounce state ---
@@ -328,10 +393,12 @@ builtin_interfaces__msg__Time sync_pulse_last_time_off;
 //                      captures an onset, then captures nothing more; the timer
 //                      is the only writer that clears it (re-arm). A single byte,
 //                      so both accesses are atomic.
-//   *_state_stable  -- the debounced pin level. Timer-private: written and read
-//                      ONLY by the timer (seeded once by reset_state). The ISRs
-//                      never touch it, so it needs no volatile and no guard -- and
-//                      no pin is ever read inside an ISR.
+//   *_state_stable  -- the debounced mechanical-input level. Timer-private:
+//                      written and read ONLY by the timer (seeded once by
+//                      reset_state). The mechanical-input ISRs never touch it,
+//                      so it needs no volatile and no guard. The safety-laser ISR
+//                      intentionally reads its digital pin to distinguish a real
+//                      sustained level from an interrupt-only electrical edge.
 //
 // Debounce model -- two independent, deliberately simple mechanisms, NEITHER of
 // which assumes the bounce settles within one timer tick:
@@ -341,7 +408,7 @@ builtin_interfaces__msg__Time sync_pulse_last_time_off;
 //      for that sensor's debounce delay; while bouncing it holds the previous
 //      level, so it never samples mid-bounce.
 //
-//   2. Onset timestamp (safety laser, button) -- see process_onset(). The prior
+//   2. Button onset timestamp -- see process_onset(). The prior
 //      design tried to reject bounce edges in the ISR by testing the timer-owned
 //      *_state_stable, which is stale between ticks: any edge a debounce-delay
 //      after the previous one re-latched, so it was correct only when the
@@ -354,11 +421,9 @@ builtin_interfaces__msg__Time sync_pulse_last_time_off;
 //      re-arming additionally requires the quiet test. This is correct regardless
 //      of how the bounce duration compares to the tick period.
 
-// OnsetSensor: per-sensor state for the two inputs that publish an activation
-// timestamp (safety-laser break, button press). It bundles the ISR/timer-shared
-// latches with the timer-owned publish cache so the ISR and process_onset() stay
-// trivial. Every field is <= 4 aligned bytes, so plain accesses are atomic on the
-// Cortex-M7; the volatile members are the ones an ISR touches.
+// Button onset latch and timer-owned epoch cache. The laser instead uses
+// LaserQualification: the same interrupt-protected sample determines both
+// its continuously-broken state and its published onset.
 struct OnsetSensor
 {
   volatile uint32_t last_bounce_us;  // micros() of the most recent edge (any)
@@ -369,14 +434,13 @@ struct OnsetSensor
   bool epoch_dirty;                  // recompute onset_ns on the next tick
 };
 
-// safety_laser_event: SAFETY_LASER_STATE_PIN onset (beam newly broken)
-OnsetSensor safety_laser_event;
+LaserQualification safety_laser;
+int64_t laser_onset_epoch_ns = 0;  // timer-private, stable between onsets
 // button_event: BUTTON_STATE_PIN onset (button newly pressed)
 OnsetSensor button_event;
 
 // Debounced pin levels (timer-private; seeded once by reset_state). Not volatile:
 // no ISR reads or writes them.
-uint8_t safety_laser_state_stable;
 uint8_t button_state_stable;
 
 // Arm restraints expose only a debounced boolean (no onset timestamp), so they
@@ -391,7 +455,7 @@ uint8_t right_arm_state_stable;
 // =============================================================================
 // Macro definitions
 // RCCHECK: evaluates fn; on rcl failure prints the error string and returns false.
-// Used inside bool-returning init/deinit functions.
+// Used inside bool-returning initialization helpers.
 #define RCCHECK(fn)                                                                                                    \
   {                                                                                                                    \
     rcl_ret_t temp_rc = fn;                                                                                            \
@@ -408,6 +472,18 @@ uint8_t right_arm_state_stable;
     if ((temp_rc != RCL_RET_OK))                                                                                       \
     {                                                                                                                  \
       printf("Error: %s\n", rcl_get_error_string().str);                                                               \
+    }                                                                                                                  \
+  }
+
+// RCBESTEFFORT: attempt non-critical maintenance or teardown and clear any
+// error so subsequent rcl calls are not contaminated. During teardown this
+// gives every entity a chance to finalize after transport loss.
+#define RCBESTEFFORT(fn)                                                                                               \
+  {                                                                                                                    \
+    rcl_ret_t temp_rc = fn;                                                                                            \
+    if ((temp_rc != RCL_RET_OK))                                                                                       \
+    {                                                                                                                  \
+      rcl_reset_error();                                                                                               \
     }                                                                                                                  \
   }
 // STRING_SET: snprintf into a rosidl string struct, then updates its size field.
@@ -603,39 +679,37 @@ static void camera_trigger_toggle_isr()
   digitalWriteFast(CAMERA_TRIGGER_CONTROL_PIN, state ? HIGH : LOW);
 }
 
-// safety_laser_broken_isr: CHANGE ISR for SAFETY_LASER_STATE_PIN. Records the
-// micros() of every edge (for the debounce/window math) and, unless an earlier
-// onset is still awaiting the timer (event_pending), latches THIS edge's micros()
-// as the activation onset and locks out further captures. It reads neither the
-// pin nor the debounced state, so nothing here samples a bouncing line; the timer
-// alone decides whether the latched edge was a real break and when to re-arm. The
-// micros()->epoch conversion also happens in the timer, so the (non-interrupt-
-// safe) epoch sync is never observed mid-update.
+// safety_laser_broken_isr: CHANGE ISR for SAFETY_LASER_STATE_PIN. Captures the
+// raw level and edge time so the timer can require a continuously broken level.
+// Each new transition into the broken level starts qualification again; a clear
+// edge therefore cancels even a nearly-qualified electrical pulse. Epoch
+// conversion remains in the timer and is never performed inside the ISR.
 static void safety_laser_broken_isr()
 {
   uint32_t now_us = micros();
-  if (!safety_laser_event.event_pending)
-  {
-    safety_laser_event.event_us = now_us;
-    safety_laser_event.event_pending = true;
-  }
-  safety_laser_event.last_bounce_us = now_us;
+  bool broken = digitalReadFast(SAFETY_LASER_STATE_PIN) == SAFETY_LASER_BROKEN_STATE;
+  safety_laser.edge(broken, now_us);
 }
 // left_arm_locked_isr: CHANGE ISR for LEFT_ARM_LOCK_STATE_PIN. Only the most
 // recent edge time is needed -- the arm-lock boolean is derived from the
 // debounced state in the timer and there is no published arm event timestamp.
+#if !BUTTON_SHARES_LEFT_ARM_LOCK_PIN
 static void left_arm_locked_isr()
 {
   left_arm_last_bounce_us = micros();
 }
+#endif
 // right_arm_locked_isr: CHANGE ISR for RIGHT_ARM_LOCK_STATE_PIN. Same as left.
+#if !BUTTON_SHARES_RIGHT_ARM_LOCK_PIN
 static void right_arm_locked_isr()
 {
   right_arm_last_bounce_us = micros();
 }
-// button_pressed_isr: CHANGE ISR for BUTTON_STATE_PIN. Same capture/lock-out
-// pattern as safety_laser_broken_isr: latch the first edge as the press onset and
-// ignore the rest until the timer drains it; no pin or state read in the ISR.
+#endif
+// button_pressed_isr: CHANGE ISR for BUTTON_STATE_PIN. Use the capture/lock-out
+// pattern: latch the first edge as the press onset and ignore the rest until the
+// timer drains it; no pin or state read in this ISR.
+#if BUTTON_INPUT_ENABLED
 static void button_pressed_isr()
 {
   uint32_t now_us = micros();
@@ -646,6 +720,7 @@ static void button_pressed_isr()
   }
   button_event.last_bounce_us = now_us;
 }
+#endif
 
 // =============================================================================
 // Output control helpers
@@ -706,71 +781,84 @@ static inline void set_solenoid(bool activate)
 // Timer callback for publishing the sensor message
 // Reads and debounces all sensor inputs (snapshotting the ISR-latched micros()
 // timestamps with interrupts disabled), populates sensor_msg, and publishes it
-// on ~/sensor. The interval since the previous tick (now_mono_ns -
-// last_call_time) is used to widen the "is_X_broken/locked" window so a
-// transition that resolves between timer ticks is still caught. All time math
+// on ~/sensor. Laser qualification requires a sustained level at a tick;
+// this is not a capture of every pulse entirely between ticks. All time math
 // is done in the steady (monotonic) clock domain; the ISR-latched micros()
 // values are converted to monotonic-ns / ROS-epoch-ns here, outside any ISR.
 void sensor_timer_callback(rcl_timer_t* timer, int64_t last_call_time)
 {
   if (timer != NULL)
   {
-    // Sample the clocks once, outside the critical section. now_us is the raw
-    // monotonic micros() used for the debounce/window math; now_mono_ns and
-    // now_epoch_ns are a matched (steady, ROS-epoch) pair used only to convert
-    // the published event timestamps from monotonic to epoch time. None of
-    // these is safe to call inside an ISR, but here we are in the main executor
-    // thread, so it is fine to read them before disabling interrupts.
-    uint32_t now_us = micros();
-    int64_t now_mono_ns = monotonic_nanos();
-    int64_t now_epoch_ns = rmw_uros_epoch_nanos();
-
-    // Debounce each pin's level: update_debounced_level() commits the live pin to
-    // *_state_stable only after the line has been quiet for that sensor's delay.
-    // The arm-lock bounce latches are single aligned 32-bit volatiles, so they are
-    // read directly (atomic); the OnsetSensor latches are snapshotted inside
-    // process_onset(). *_state_stable is timer-private, so updating it needs no
-    // interrupt guard. Elapsed times use wrap-safe unsigned micros() subtraction.
-    uint32_t us_since_safety_laser_bounced = now_us - safety_laser_event.last_bounce_us;
+    // No ISR can replace the onset between sampling "now", qualifying its
+    // level and selecting the timestamp. A later edge belongs to the next tick.
+    noInterrupts();
+    const uint32_t now_us = micros();
+    const LaserSample laser = safety_laser.sample(now_us, SAFETY_LASER_BREAK_QUALIFICATION_US);
+    interrupts();
+    const int64_t now_mono_ns = monotonic_nanos();
+    const int64_t now_epoch_ns = rmw_uros_epoch_nanos();
+#if !BUTTON_SHARES_LEFT_ARM_LOCK_PIN
     uint32_t us_since_left_arm_bounced = now_us - left_arm_last_bounce_us;
+#endif
+#if !BUTTON_SHARES_RIGHT_ARM_LOCK_PIN
     uint32_t us_since_right_arm_bounced = now_us - right_arm_last_bounce_us;
+#endif
+#if BUTTON_INPUT_ENABLED
     uint32_t us_since_button_bounced = now_us - button_event.last_bounce_us;
-    uint8_t safety_laser_level = update_debounced_level(SAFETY_LASER_STATE_PIN, us_since_safety_laser_bounced,
-                                                        SAFETY_LASER_DEBOUNCE_DELAY_US, &safety_laser_state_stable);
+#endif
+#if !BUTTON_SHARES_LEFT_ARM_LOCK_PIN
     uint8_t left_arm_level = update_debounced_level(LEFT_ARM_LOCK_STATE_PIN, us_since_left_arm_bounced,
                                                     ARM_LOCK_DEBOUNCE_DELAY_US, &left_arm_state_stable);
+#endif
+#if !BUTTON_SHARES_RIGHT_ARM_LOCK_PIN
     uint8_t right_arm_level = update_debounced_level(RIGHT_ARM_LOCK_STATE_PIN, us_since_right_arm_bounced,
                                                      ARM_LOCK_DEBOUNCE_DELAY_US, &right_arm_state_stable);
+#endif
+#if BUTTON_INPUT_ENABLED
     uint8_t button_level = update_debounced_level(BUTTON_STATE_PIN, us_since_button_bounced, BUTTON_DEBOUNCE_DELAY_US,
                                                   &button_state_stable);
+#endif
 
-    // Published booleans. The safety laser fails safe: it also reports broken if
-    // ANY edge occurred within the last tick (us_since_bounce < window), catching a
-    // break that bounced and resolved between two ticks. The arm locks require the
-    // locked level to have been stable for a full tick. last_call_time is unused --
-    // all elapsed-time math stays in the wrap-safe micros() domain.
-    // NOTE (needs on-rig validation): confirm the window width/polarity on hardware.
+    // Published booleans. The safety laser reports unsafe only after the raw
+    // broken level has remained uninterrupted for the configured qualification
+    // time. This rejects short electrical pulses without allowing a clear edge
+    // to inherit time from an earlier break. The arm locks require the locked
+    // level to have been stable for a full tick. last_call_time is unused -- all
+    // elapsed-time math stays in the wrap-safe micros() domain.
     RCLC_UNUSED(last_call_time);
     const uint32_t window_us = SENSOR_PERIOD_MS * 1000UL;
-    sensor_msg.is_safety_laser_broken =
-        (safety_laser_level == SAFETY_LASER_BROKEN_STATE) || (us_since_safety_laser_bounced < window_us);
+    sensor_msg.is_safety_laser_broken = laser.broken;
+#if BUTTON_SHARES_LEFT_ARM_LOCK_PIN
+    sensor_msg.is_left_arm_locked = false;
+#else
     sensor_msg.is_left_arm_locked =
         (left_arm_level == LEFT_ARM_LOCKED_STATE) && (us_since_left_arm_bounced > window_us);
+#endif
+#if BUTTON_SHARES_RIGHT_ARM_LOCK_PIN
+    sensor_msg.is_right_arm_locked = false;
+#else
     sensor_msg.is_right_arm_locked =
         (right_arm_level == RIGHT_ARM_LOCKED_STATE) && (us_since_right_arm_bounced > window_us);
+#endif
+#if BUTTON_INPUT_ENABLED
     sensor_msg.is_button_pressed = (button_level == BUTTON_PRESSED_STATE);
+#else
+    sensor_msg.is_button_pressed = false;
+#endif
 
-    // Onset timestamps (safety-laser break, button press): drain each capture/
-    // lock-out latch and publish its compute-once, cached onset time (byte-
-    // identical between events). The onset is gated on the DEBOUNCED break/press
-    // level -- not the laser's fail-safe window -- so a stray edge that never
-    // sustains does not stamp a false onset.
-    NS_TO_ROS_TIME(sensor_msg.safety_laser_last_time_broken,
-                   process_onset(&safety_laser_event, safety_laser_level == SAFETY_LASER_BROKEN_STATE,
-                                 SAFETY_LASER_DEBOUNCE_DELAY_US, now_us, now_mono_ns, now_epoch_ns));
+    // Never re-read the live laser latch here: a new ISR edge can already
+    // have occurred since the state selected for this message.
+    if (laser.update_epoch)
+      laser_onset_epoch_ns = onset_us_to_epoch_ns(laser.onset_us, now_us, now_mono_ns, now_epoch_ns);
+    NS_TO_ROS_TIME(sensor_msg.safety_laser_last_time_broken, laser_onset_epoch_ns);
+#if BUTTON_INPUT_ENABLED
     NS_TO_ROS_TIME(sensor_msg.button_last_time_pressed,
                    process_onset(&button_event, button_level == BUTTON_PRESSED_STATE, BUTTON_DEBOUNCE_DELAY_US, now_us,
                                  now_mono_ns, now_epoch_ns));
+#else
+    sensor_msg.button_last_time_pressed.sec = 0;
+    sensor_msg.button_last_time_pressed.nanosec = 0;
+#endif
 
     // Populate remaining sensor message
     GET_CURRENT_ROS_TIME(sensor_msg.header.stamp);
@@ -824,6 +912,11 @@ void sync_pulse_start_timer_callback(rcl_timer_t* timer, int64_t last_call_time)
   RCLC_UNUSED(last_call_time);
   if (timer != NULL)
   {
+    if (!sync_pulses_enabled)
+    {
+      RCASSERT(rcl_timer_cancel(timer), "Failed to cancel disabled sync pulse start timer");
+      return;
+    }
     set_sync_pulse(true);
     GET_CURRENT_ROS_TIME(sync_pulse_last_time_on);
 
@@ -843,6 +936,11 @@ void sync_pulse_base_timer_callback(rcl_timer_t* timer, int64_t last_call_time)
   RCLC_UNUSED(last_call_time);
   if (timer != NULL)
   {
+    if (!sync_pulses_enabled)
+    {
+      RCASSERT(rcl_timer_cancel(timer), "Failed to cancel disabled sync pulse base timer");
+      return;
+    }
     ASSERT(!sync_pulse_state, "Sync pulse is should be off when the base timer is called");
 
     int64_t delay_ms = random(SYNC_PULSE_DELAY_MAX_MS - SYNC_PULSE_DELAY_MIN_MS) + SYNC_PULSE_DELAY_MIN_MS;
@@ -854,6 +952,30 @@ void sync_pulse_base_timer_callback(rcl_timer_t* timer, int64_t last_call_time)
     DEBUG("Sync pulse start scheduled for %lld ms from now", delay_ms);
   }
 }
+static void stop_sync_pulses()
+{
+  sync_pulses_enabled = false;
+  RCBESTEFFORT(rcl_timer_cancel(&sync_pulse_base_timer));
+  RCBESTEFFORT(rcl_timer_cancel(&sync_pulse_start_timer));
+  RCBESTEFFORT(rcl_timer_cancel(&sync_pulse_end_timer));
+  RCBESTEFFORT(rcl_timer_cancel(&sync_pulses_duration_timer));
+  if (sync_pulse_state)
+  {
+    GET_CURRENT_ROS_TIME(sync_pulse_last_time_off);
+  }
+  set_sync_pulse(false);
+}
+
+void sync_pulses_duration_timer_callback(rcl_timer_t* timer, int64_t last_call_time)
+{
+  RCLC_UNUSED(last_call_time);
+  if (timer != NULL)
+  {
+    stop_sync_pulses();
+    LOG("Sync pulses stopped after bounded duration");
+  }
+}
+
 
 // =============================================================================
 // Service callbacks
@@ -964,6 +1086,45 @@ void set_reward_callback(const void* req, void* res)
   LOG("%s", response->message.data);
 }
 
+// smartglass_timer_callback: restore the state captured before a temporary change.
+void smartglass_timer_callback(rcl_timer_t* timer, int64_t last_call_time)
+{
+  RCLC_UNUSED(last_call_time);
+  if (timer != NULL)
+  {
+    set_smartglass(smartglass_restore_state);
+    RCASSERT(rcl_timer_cancel(timer), "Failed to cancel smartglass timer");
+    LOG("Smartglass temporary change finished");
+  }
+}
+
+// set_buzzer_callback: pulse the selected hand buzzer(s) for exactly
+// ARM_BUZZER_DURATION_MS without changing either arm-restraint output.
+void set_buzzer_callback(const void* req, void* res)
+{
+  const tabletop_interfaces__srv__SetBuzzer_Request* request =
+      static_cast<const tabletop_interfaces__srv__SetBuzzer_Request*>(req);
+  tabletop_interfaces__srv__SetBuzzer_Response* response =
+      static_cast<tabletop_interfaces__srv__SetBuzzer_Response*>(res);
+
+  if (!request->left_arm && !request->right_arm)
+  {
+    response->success = false;
+    STRING_SET(&response->message, "No buzzer specified");
+    LOG("%s", response->message.data);
+    return;
+  }
+
+  digitalWriteFast(LEFT_ARM_BUZZER_CONTROL_PIN, request->left_arm ? HIGH : LOW);
+  digitalWriteFast(RIGHT_ARM_BUZZER_CONTROL_PIN, request->right_arm ? HIGH : LOW);
+  RCASSERT(rcl_timer_reset(&arm_buzzer_timer), "Failed to reset arm buzzer timer");
+
+  response->success = true;
+  STRING_SET(&response->message, "%s buzzer started for 1.000 s",
+             request->left_arm && request->right_arm ? "Both" : (request->left_arm ? "Left" : "Right"));
+  LOG("%s", response->message.data);
+}
+
 // arm_buzzer_callback: one-shot; fires ARM_BUZZER_DURATION_MS after an unlock command.
 // Timer callback to stop the arm buzzer control
 // Drives both arm buzzer pins LOW and cancels itself.
@@ -1040,8 +1201,8 @@ void set_arm_lock_callback(const void* req, void* res)
 }
 
 // set_smartglass_callback: backs ~/set_smartglass (tabletop_interfaces/srv/SetSmartglass).
-// Service callback for controlling the smartglass
-// Reveals (transparent) or occludes the smartglass pane via set_smartglass().
+// A zero duration changes state normally. A positive duration changes it
+// temporarily and restores the previous state in firmware.
 void set_smartglass_callback(const void* req, void* res)
 {
   const tabletop_interfaces__srv__SetSmartglass_Request* request =
@@ -1049,10 +1210,41 @@ void set_smartglass_callback(const void* req, void* res)
   tabletop_interfaces__srv__SetSmartglass_Response* response =
       static_cast<tabletop_interfaces__srv__SetSmartglass_Response*>(res);
 
-  set_smartglass(request->reveal);
+  int64_t duration_ns = ROS_TIME_TO_NS(request->duration);
+  if (duration_ns < 0)
+  {
+    response->success = false;
+    STRING_SET(&response->message, "Smartglass duration cannot be negative");
+    LOG("%s", response->message.data);
+    return;
+  }
+
+  bool timer_is_canceled;
+  RCASSERT(rcl_timer_is_canceled(&smartglass_timer, &timer_is_canceled),
+           "Failed to check if smartglass timer is canceled");
+
+  if (duration_ns > 0)
+  {
+    smartglass_restore_state = is_smartglass_revealed;
+    set_smartglass(request->reveal);
+    int64_t old_period_ns;
+    RCASSERT(rcl_timer_exchange_period(&smartglass_timer, duration_ns, &old_period_ns),
+             "Failed to exchange smartglass timer period");
+    RCASSERT(rcl_timer_reset(&smartglass_timer), "Failed to reset smartglass timer");
+    STRING_SET(&response->message, "Smartglass temporarily %s for %.3f s",
+               request->reveal ? "revealed" : "occluded", duration_ns / 1e9);
+  }
+  else
+  {
+    if (!timer_is_canceled)
+    {
+      RCASSERT(rcl_timer_cancel(&smartglass_timer), "Failed to cancel smartglass timer");
+    }
+    set_smartglass(request->reveal);
+    STRING_SET(&response->message, "Smartglass %s", request->reveal ? "revealed" : "occluded");
+  }
 
   response->success = true;
-  STRING_SET(&response->message, "Smartglass %s", request->reveal ? "revealed" : "occluded");
   LOG("%s", response->message.data);
 }
 
@@ -1074,6 +1266,52 @@ void set_solenoid_callback(const void* req, void* res)
   LOG("%s", response->message.data);
 }
 
+// set_sync_pulses_callback: controls the experiment reference TTL generator.
+// A zero duration enables until an explicit disable. A positive duration is
+// enforced by a Teensy timer, so the dashboard cannot leave the output running.
+void set_sync_pulses_callback(const void* req, void* res)
+{
+  const tabletop_interfaces__srv__SetSyncPulses_Request* request =
+      static_cast<const tabletop_interfaces__srv__SetSyncPulses_Request*>(req);
+  tabletop_interfaces__srv__SetSyncPulses_Response* response =
+      static_cast<tabletop_interfaces__srv__SetSyncPulses_Response*>(res);
+
+  int64_t duration_ns = ROS_TIME_TO_NS(request->duration);
+  if (duration_ns < 0 || (!request->enable && duration_ns != 0))
+  {
+    response->success = false;
+    STRING_SET(&response->message, "Invalid sync pulse duration");
+    LOG("%s", response->message.data);
+    return;
+  }
+
+  stop_sync_pulses();
+  if (request->enable)
+  {
+    sync_pulses_enabled = true;
+    RCASSERT(rcl_timer_reset(&sync_pulse_base_timer), "Failed to start sync pulse base timer");
+    if (duration_ns > 0)
+    {
+      int64_t old_period_ns;
+      RCASSERT(rcl_timer_exchange_period(&sync_pulses_duration_timer, duration_ns, &old_period_ns),
+               "Failed to exchange sync pulse duration timer period");
+      RCASSERT(rcl_timer_reset(&sync_pulses_duration_timer), "Failed to reset sync pulse duration timer");
+      STRING_SET(&response->message, "Sync pulses enabled for %.3f s", duration_ns / 1e9);
+    }
+    else
+    {
+      STRING_SET(&response->message, "Sync pulses enabled");
+    }
+  }
+  else
+  {
+    STRING_SET(&response->message, "Sync pulses disabled");
+  }
+
+  response->success = true;
+  LOG("%s", response->message.data);
+}
+
 // =============================================================================
 // Session lifecycle helpers
 // =============================================================================
@@ -1084,12 +1322,15 @@ void reset_state()
 {
   set_left_arm_lock(true);
   set_right_arm_lock(true);
+  digitalWriteFast(LEFT_ARM_BUZZER_CONTROL_PIN, LOW);
+  digitalWriteFast(RIGHT_ARM_BUZZER_CONTROL_PIN, LOW);
   set_smartglass(true);
   set_reward(false);
   set_sync_pulse(false);
   set_solenoid(false);
 
-  agent_sync_retries = 0;
+  sync_pulses_enabled = false;
+  agent_liveness_retries = 0;
   sync_pulse_last_time_on.sec = 0;
   sync_pulse_last_time_on.nanosec = 0;
   sync_pulse_last_time_off.sec = 0;
@@ -1102,13 +1343,8 @@ void reset_state()
   // window in an inconsistent state until the pin was toggled once -- the
   // suspected cause of the spurious first-trial "safety laser broken" report.
   //
-  // The bounce/onset latches hold raw micros() and are seeded to the current
-  // micros() so "time since last bounce" starts near zero (i.e. "just settled")
-  // rather than at a stale value, and the onset latches start un-armed
-  // (event_pending=false). Note this errs to the fail-safe side for the laser: it
-  // may read broken for at most one sensor tick after a reset, which is the safe
-  // direction (motion stays gated) and is absorbed by the host-side
-  // required-safe-time gate.
+  // Seed latches on raw micros(). Laser qualification starts a new window
+  // when its CHANGE interrupt becomes active after session initialization.
   //
   // The published onset timestamps cannot be computed here: reset_state runs
   // BEFORE the micro-ROS time sync (see init_client's ordering), so the epoch
@@ -1118,11 +1354,7 @@ void reset_state()
   // a real onset occurs the published timestamp is therefore the reset instant.
   noInterrupts();
   uint32_t now_us = micros();
-  safety_laser_event.last_bounce_us = now_us;
-  safety_laser_event.event_us = now_us;
-  safety_laser_event.event_pending = false;
-  safety_laser_event.confirmed_event_us = now_us;
-  safety_laser_event.epoch_dirty = true;
+  safety_laser.reset(digitalReadFast(SAFETY_LASER_STATE_PIN) == SAFETY_LASER_BROKEN_STATE, now_us);
   button_event.last_bounce_us = now_us;
   button_event.event_us = now_us;
   button_event.event_pending = false;
@@ -1133,16 +1365,27 @@ void reset_state()
 
   // Seed the debounced level from the live pin so the first tick starts from the
   // real pin level rather than an undefined/zero state.
-  safety_laser_state_stable = digitalReadFast(SAFETY_LASER_STATE_PIN);
+#if BUTTON_SHARES_LEFT_ARM_LOCK_PIN
+  left_arm_state_stable = !LEFT_ARM_LOCKED_STATE;
+#else
   left_arm_state_stable = digitalReadFast(LEFT_ARM_LOCK_STATE_PIN);
+#endif
+#if BUTTON_SHARES_RIGHT_ARM_LOCK_PIN
+  right_arm_state_stable = !RIGHT_ARM_LOCKED_STATE;
+#else
   right_arm_state_stable = digitalReadFast(RIGHT_ARM_LOCK_STATE_PIN);
+#endif
+#if BUTTON_INPUT_ENABLED
   button_state_stable = digitalReadFast(BUTTON_STATE_PIN);
+#else
+  button_state_stable = !BUTTON_PRESSED_STATE;
+#endif
   interrupts();
 }
 
 // init_client: creates all micro-ROS entities for one agent session.
 // Order: reset_state -> allocator -> support -> node -> publishers -> services ->
-//        timers -> executor (11 handles) -> time sync -> attach ISRs.
+//        timers -> executor -> time sync -> attach ISRs.
 // Returns true on success; RCCHECK() returns false on any rcl failure.
 bool init_client()
 {
@@ -1173,6 +1416,9 @@ bool init_client()
   RCCHECK(rclc_service_init_default(&set_arm_lock_service, &node,
                                     ROSIDL_GET_SRV_TYPE_SUPPORT(tabletop_interfaces, srv, SetArmLock),
                                     SET_ARM_LOCK_SRV_NAME));
+  RCCHECK(rclc_service_init_default(&set_buzzer_service, &node,
+                                    ROSIDL_GET_SRV_TYPE_SUPPORT(tabletop_interfaces, srv, SetBuzzer),
+                                    SET_BUZZER_SRV_NAME));
   RCCHECK(rclc_service_init_default(&set_smartglass_service, &node,
                                     ROSIDL_GET_SRV_TYPE_SUPPORT(tabletop_interfaces, srv, SetSmartglass),
                                     SET_SMARTGLASS_SRV_NAME));
@@ -1182,50 +1428,74 @@ bool init_client()
   RCCHECK(rclc_service_init_default(&set_solenoid_service, &node,
                                     ROSIDL_GET_SRV_TYPE_SUPPORT(tabletop_interfaces, srv, SetSolenoid),
                                     SET_SOLENOID_SRV_NAME));
+  RCCHECK(rclc_service_init_default(&set_sync_pulses_service, &node,
+                                    ROSIDL_GET_SRV_TYPE_SUPPORT(tabletop_interfaces, srv, SetSyncPulses),
+                                    SET_SYNC_PULSES_SRV_NAME));
   LOG("Services initialized");
 
   // Timers
   RCCHECK(rclc_timer_init_default2(&sync_pulse_base_timer, &support, RCL_MS_TO_NS(SYNC_PULSE_BASE_PERIOD_MS),
-                                   sync_pulse_base_timer_callback, true));
+                                   sync_pulse_base_timer_callback, false));
   RCCHECK(rclc_timer_init_default2(&sync_pulse_start_timer, &support, RCL_MS_TO_NS(SYNC_PULSE_DELAY_MIN_MS),
                                    sync_pulse_start_timer_callback, false));
   RCCHECK(rclc_timer_init_default2(&sync_pulse_end_timer, &support, RCL_MS_TO_NS(SYNC_PULSE_DURATION_MS),
                                    sync_pulse_end_timer_callback, false));
+  RCCHECK(rclc_timer_init_default2(&sync_pulses_duration_timer, &support, RCL_MS_TO_NS(10000),
+                                   sync_pulses_duration_timer_callback, false));
   RCCHECK(
       rclc_timer_init_default2(&sensor_timer, &support, RCL_MS_TO_NS(SENSOR_PERIOD_MS), sensor_timer_callback, true));
   RCCHECK(rclc_timer_init_default2(&reward_timer, &support, RCL_MS_TO_NS(1000), reward_timer_callback, false));
+  RCCHECK(rclc_timer_init_default2(&smartglass_timer, &support, RCL_MS_TO_NS(1000),
+                                   smartglass_timer_callback, false));
   RCCHECK(rclc_timer_init_default2(&arm_buzzer_timer, &support, RCL_MS_TO_NS(ARM_BUZZER_DURATION_MS),
                                    arm_buzzer_callback, false));
   LOG("Timers initialized");
 
   // Executor
-  RCCHECK(rclc_executor_init(&executor, &support.context, 11, &allocator));
+  RCCHECK(rclc_executor_init(&executor, &support.context, EXECUTOR_HANDLE_COUNT, &allocator));
   RCCHECK(rclc_executor_add_timer(&executor, &sensor_timer));
   RCCHECK(rclc_executor_add_timer(&executor, &sync_pulse_base_timer));
   RCCHECK(rclc_executor_add_timer(&executor, &sync_pulse_start_timer));
   RCCHECK(rclc_executor_add_timer(&executor, &sync_pulse_end_timer));
+  RCCHECK(rclc_executor_add_timer(&executor, &sync_pulses_duration_timer));
   RCCHECK(rclc_executor_add_timer(&executor, &reward_timer));
+  RCCHECK(rclc_executor_add_timer(&executor, &smartglass_timer));
   RCCHECK(rclc_executor_add_timer(&executor, &arm_buzzer_timer));
   RCCHECK(rclc_executor_add_service(&executor, &ping_service, &ping_request, &ping_response, ping_callback));
   RCCHECK(rclc_executor_add_service(&executor, &set_arm_lock_service, &set_arm_lock_request, &set_arm_lock_response,
                                     set_arm_lock_callback));
+  RCCHECK(rclc_executor_add_service(&executor, &set_buzzer_service, &set_buzzer_request, &set_buzzer_response,
+                                    set_buzzer_callback));
   RCCHECK(rclc_executor_add_service(&executor, &set_smartglass_service, &set_smartglass_request,
                                     &set_smartglass_response, set_smartglass_callback));
   RCCHECK(rclc_executor_add_service(&executor, &set_reward_service, &set_reward_request, &set_reward_response,
                                     set_reward_callback));
   RCCHECK(rclc_executor_add_service(&executor, &set_solenoid_service, &set_solenoid_request, &set_solenoid_response,
                                     set_solenoid_callback));
+  RCCHECK(rclc_executor_add_service(&executor, &set_sync_pulses_service, &set_sync_pulses_request,
+                                    &set_sync_pulses_response, set_sync_pulses_callback));
   LOG("Executor initialized");
 
   RCCHECK(rmw_uros_sync_session(1000));
 
   LOG("Session synced");
+  LOG("Safety laser qualification: %d ms", SAFETY_LASER_BREAK_QUALIFICATION_MS);
 
   // Attach interrupt service routines
+  noInterrupts();
   attachInterrupt(digitalPinToInterrupt(SAFETY_LASER_STATE_PIN), safety_laser_broken_isr, SAFETY_LASER_ISR_TRIGGER);
+  // The pin may have changed during agent discovery, while the ISR was detached.
+  safety_laser.begin_observation(digitalReadFast(SAFETY_LASER_STATE_PIN) == SAFETY_LASER_BROKEN_STATE, micros());
+  interrupts();
+#if !BUTTON_SHARES_LEFT_ARM_LOCK_PIN
   attachInterrupt(digitalPinToInterrupt(LEFT_ARM_LOCK_STATE_PIN), left_arm_locked_isr, LEFT_ARM_ISR_TRIGGER);
+#endif
+#if !BUTTON_SHARES_RIGHT_ARM_LOCK_PIN
   attachInterrupt(digitalPinToInterrupt(RIGHT_ARM_LOCK_STATE_PIN), right_arm_locked_isr, RIGHT_ARM_ISR_TRIGGER);
+#endif
+#if BUTTON_INPUT_ENABLED
   attachInterrupt(digitalPinToInterrupt(BUTTON_STATE_PIN), button_pressed_isr, BUTTON_ISR_TRIGGER);
+#endif
 
   return true;
 }
@@ -1233,43 +1503,53 @@ bool init_client()
 // deinit_client: tears down all micro-ROS entities after a session ends.
 // Order: detach ISRs -> reset_state -> set destroy timeout to 0 ->
 //        fini publishers, timers, services, executor, node, support.
-// Returns true on success; transition target is WAITING_AGENT or UNRECOVERABLE_ERROR.
-bool deinit_client()
+// Teardown is deliberately best-effort: after transport loss, fini calls may
+// report errors even though local cleanup can continue. Always return to
+// WAITING_AGENT so the board can establish a fresh session.
+void deinit_client()
 {
   // Detach interrupt service routines
   detachInterrupt(digitalPinToInterrupt(SAFETY_LASER_STATE_PIN));
+#if !BUTTON_SHARES_LEFT_ARM_LOCK_PIN
   detachInterrupt(digitalPinToInterrupt(LEFT_ARM_LOCK_STATE_PIN));
+#endif
+#if !BUTTON_SHARES_RIGHT_ARM_LOCK_PIN
   detachInterrupt(digitalPinToInterrupt(RIGHT_ARM_LOCK_STATE_PIN));
+#endif
+#if BUTTON_INPUT_ENABLED
   detachInterrupt(digitalPinToInterrupt(BUTTON_STATE_PIN));
+#endif
 
   // Reset output pins
   reset_state();
 
   // Destroy session
   rmw_context_t* rmw_context = rcl_context_get_rmw_context(&support.context);
-  RCCHECK(rmw_uros_set_context_entity_destroy_session_timeout(rmw_context, 0));
+  RCBESTEFFORT(rmw_uros_set_context_entity_destroy_session_timeout(rmw_context, 0));
 
   // Destroy entities
-  RCCHECK(rcl_publisher_fini(&sensor_publisher, &node));
-  RCCHECK(rcl_publisher_fini(&log_publisher, &node));
-  RCCHECK(rcl_timer_fini(&sync_pulse_base_timer));
-  RCCHECK(rcl_timer_fini(&sync_pulse_start_timer));
-  RCCHECK(rcl_timer_fini(&sync_pulse_end_timer));
-  RCCHECK(rcl_timer_fini(&sensor_timer));
-  RCCHECK(rcl_timer_fini(&reward_timer));
-  RCCHECK(rcl_timer_fini(&arm_buzzer_timer));
-  RCCHECK(rcl_service_fini(&ping_service, &node));
-  RCCHECK(rcl_service_fini(&set_arm_lock_service, &node));
-  RCCHECK(rcl_service_fini(&set_smartglass_service, &node));
-  RCCHECK(rcl_service_fini(&set_reward_service, &node));
-  RCCHECK(rcl_service_fini(&set_solenoid_service, &node));
-  RCCHECK(rclc_executor_fini(&executor));
-  RCCHECK(rcl_node_fini(&node));
-  RCCHECK(rclc_support_fini(&support));
+  RCBESTEFFORT(rcl_publisher_fini(&sensor_publisher, &node));
+  RCBESTEFFORT(rcl_publisher_fini(&log_publisher, &node));
+  RCBESTEFFORT(rcl_timer_fini(&sync_pulse_base_timer));
+  RCBESTEFFORT(rcl_timer_fini(&sync_pulse_start_timer));
+  RCBESTEFFORT(rcl_timer_fini(&sync_pulses_duration_timer));
+  RCBESTEFFORT(rcl_timer_fini(&sync_pulse_end_timer));
+  RCBESTEFFORT(rcl_timer_fini(&sensor_timer));
+  RCBESTEFFORT(rcl_timer_fini(&reward_timer));
+  RCBESTEFFORT(rcl_timer_fini(&smartglass_timer));
+  RCBESTEFFORT(rcl_timer_fini(&arm_buzzer_timer));
+  RCBESTEFFORT(rcl_service_fini(&ping_service, &node));
+  RCBESTEFFORT(rcl_service_fini(&set_arm_lock_service, &node));
+  RCBESTEFFORT(rcl_service_fini(&set_buzzer_service, &node));
+  RCBESTEFFORT(rcl_service_fini(&set_smartglass_service, &node));
+  RCBESTEFFORT(rcl_service_fini(&set_reward_service, &node));
+  RCBESTEFFORT(rcl_service_fini(&set_sync_pulses_service, &node));
+  RCBESTEFFORT(rcl_service_fini(&set_solenoid_service, &node));
+  RCBESTEFFORT(rclc_executor_fini(&executor));
+  RCBESTEFFORT(rcl_node_fini(&node));
+  RCBESTEFFORT(rclc_support_fini(&support));
 
   printf("Client deinitialized\n");
-
-  return true;
 }
 
 // =============================================================================
@@ -1305,7 +1585,9 @@ void setup()
   pinMode(SAFETY_LASER_STATE_PIN, INPUT_PULLUP);
   pinMode(LEFT_ARM_LOCK_STATE_PIN, INPUT_PULLUP);
   pinMode(RIGHT_ARM_LOCK_STATE_PIN, INPUT_PULLUP);
+#if BUTTON_INPUT_ENABLED
   pinMode(BUTTON_STATE_PIN, INPUT_PULLUP);
+#endif
   for (size_t i = 0; i < 5; i++)
   {
     pinMode(LEFT_GLOVE_STATE_PINS[i], INPUT);
@@ -1324,6 +1606,8 @@ void setup()
   // create message memories
   bool success = micro_ros_utilities_create_message_memory(
       ROSIDL_GET_MSG_TYPE_SUPPORT(tabletop_interfaces, srv, SetArmLock_Response), &set_arm_lock_response, memory_conf);
+  success &= micro_ros_utilities_create_message_memory(
+      ROSIDL_GET_MSG_TYPE_SUPPORT(tabletop_interfaces, srv, SetBuzzer_Response), &set_buzzer_response, memory_conf);
   success &= micro_ros_utilities_create_message_memory(ROSIDL_GET_MSG_TYPE_SUPPORT(tabletop_interfaces, srv,
                                                                                    SetSmartglass_Response),
                                                        &set_smartglass_response, memory_conf);
@@ -1331,6 +1615,8 @@ void setup()
       ROSIDL_GET_MSG_TYPE_SUPPORT(tabletop_interfaces, srv, SetReward_Response), &set_reward_response, memory_conf);
   success &= micro_ros_utilities_create_message_memory(
       ROSIDL_GET_MSG_TYPE_SUPPORT(tabletop_interfaces, srv, SetSolenoid_Response), &set_solenoid_response, memory_conf);
+  success &= micro_ros_utilities_create_message_memory(ROSIDL_GET_MSG_TYPE_SUPPORT(tabletop_interfaces, srv,
+      SetSyncPulses_Response), &set_sync_pulses_response, memory_conf);
   success &= micro_ros_utilities_create_message_memory(ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String), &log_msg,
                                                        memory_conf);
 
@@ -1348,9 +1634,9 @@ void setup()
 // loop: runs continuously after setup(); drives the agent_state machine.
 //   WAITING_AGENT      -- polls rmw_uros_ping_agent() every AGENT_RECONNECT_PERIOD_MS.
 //   AGENT_AVAILABLE    -- calls init_client(); transitions to CONNECTED or DISCONNECTED.
-//   AGENT_CONNECTED    -- slow-blinks LED, re-syncs ROS time every AGENT_SYNC_PERIOD_MS,
-//                         spins executor; disconnects on sync failure or executor error.
-//   AGENT_DISCONNECTED -- calls deinit_client(); transitions to WAITING_AGENT or ERROR.
+//   AGENT_CONNECTED    -- slow-blinks LED, pings for liveness, periodically
+//                         re-syncs ROS time, and spins the executor.
+//   AGENT_DISCONNECTED -- best-effort teardown, then returns to WAITING_AGENT.
 //   UNRECOVERABLE_ERROR -- fast-blinks LED; Teensy reboot required.
 void loop()
 {
@@ -1369,11 +1655,12 @@ void loop()
       break;
     case AGENT_CONNECTED:
       EXECUTE_EVERY_N_MS(BLINK_CONNECTED_PERIOD_MS, digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN)););
-      EXECUTE_EVERY_N_MS(AGENT_SYNC_PERIOD_MS,
-                         agent_sync_retries = (RMW_RET_OK == rmw_uros_sync_session(AGENT_SYNC_TIMEOUT_MS)) ?
-                                                  0 :
-                                                  agent_sync_retries + 1;);
-      if ((agent_sync_retries >= AGENT_SYNC_MAX_RETRIES) ||
+      EXECUTE_EVERY_N_MS(AGENT_LIVENESS_PERIOD_MS,
+                         agent_liveness_retries = (RMW_RET_OK == rmw_uros_ping_agent(AGENT_LIVENESS_TIMEOUT_MS, 1)) ?
+                                                      0 :
+                                                      agent_liveness_retries + 1;);
+      EXECUTE_EVERY_N_MS(AGENT_SYNC_PERIOD_MS, RCBESTEFFORT(rmw_uros_sync_session(AGENT_SYNC_TIMEOUT_MS)););
+      if ((agent_liveness_retries >= AGENT_LIVENESS_MAX_RETRIES) ||
           (RCL_RET_OK != rclc_executor_spin_some(&executor, RCL_MS_TO_NS(EXECUTOR_SPIN_TIMEOUT_MS))))
       {
         agent_state = AGENT_DISCONNECTED;
@@ -1381,7 +1668,8 @@ void loop()
       break;
     case AGENT_DISCONNECTED:
       digitalWrite(LED_BUILTIN, LOW);
-      agent_state = deinit_client() ? WAITING_AGENT : UNRECOVERABLE_ERROR;
+      deinit_client();
+      agent_state = WAITING_AGENT;
       break;
     case UNRECOVERABLE_ERROR:
       EXECUTE_EVERY_N_MS(BLINK_ERROR_PERIOD_MS, digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN)););

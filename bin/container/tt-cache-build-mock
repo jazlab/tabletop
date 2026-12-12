@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Entry point for tt-cache-build's hardware-free, network-isolated container.
+set -eo pipefail
+
+source /opt/ros/jazzy/setup.bash
+source /tabletop/install/setup.bash
+export PATH="/tabletop/.venv.container/bin:$PATH"
+# Available immediately in a source checkout; no package rebuild for this tool.
+export PYTHONPATH="/tabletop/src/ros/tabletop/tabletop_tasks:${PYTHONPATH:-}"
+export TABLETOP_DIR=/tabletop TABLETOP_CACHE_DIR=/offline
+export ROS_LOG_DIR=/offline/logs ROS_HOME=/tmp/ros ROS_BAG_DIR=/tmp/bags
+export ROS_DOMAIN_ID=107 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLCONFIGDIR=/tmp/mpl
+export LEFT_ROBOT_IP=127.0.0.1 RIGHT_ROBOT_IP=127.0.0.1
+export LEFT_SIM_ROBOT_IP=127.0.0.1 RIGHT_SIM_ROBOT_IP=127.0.0.1
+export REVERSE_IP=127.0.0.1 SIM_REVERSE_IP=127.0.0.1 PULSE_SERVER=unix:/nonexistent
+
+# Also prevent inadvertent use outside the isolated container.
+if [[ -S /var/run/docker.sock ]] || [[ -e /dev/ttyACM0 ]] || \
+        [[ $(ls -1 /sys/class/net) != lo ]]; then
+    echo 'Offline cache builder requires network-none Docker with no hardware devices.' >&2
+    exit 2
+fi
+
+mkdir -p "$ROS_LOG_DIR" "$ROS_HOME" "$ROS_BAG_DIR"
+cd /tabletop
+python3 -m tabletop_tasks.offline_cache "$@"
+export TABLETOP_OFFLINE_CACHE_BUILD=1
+
+ros2 launch tabletop_rig dual_ur.launch.py robot_mode:=mock log_level:=WARN \
+    > "$ROS_LOG_DIR/mock-ur.log" 2>&1 &
+jobs_to_stop=("$!")
+trap 'kill -TERM "${jobs_to_stop[@]}" 2>/dev/null || true; wait "${jobs_to_stop[@]}" || true' EXIT
+for device in teensy flic eyelink; do
+    ros2 launch tabletop_rig "${device}.launch.py" simulate:=true log_level:=WARN \
+        > "$ROS_LOG_DIR/mock-$device.log" 2>&1 &
+    jobs_to_stop+=("$!")
+done
+ros2 launch tabletop_rig commander.launch.py robot_mode:=mock use_sound:=false \
+    commander_param_file:=/offline/mock-commander.yaml \
+    coro_module:=tabletop_tasks.offline_cache coro_name:=run
