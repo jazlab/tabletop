@@ -117,6 +117,8 @@ Shared defaults live in `common_manipulation_interface`; per-arm sections
 | --- | --- |
 | `execution.allowed_duration_scaling` | Multiplier on nominal trajectory duration for the execution timeout window. |
 | `execution.allowed_duration_margin` | Additional seconds added to the scaled duration window. |
+| `execution.result_delivery_grace` | Additional result-delivery wait after a controller has already reported `SUCCEEDED`; does not extend active motion. |
+| `execution.result_recovery_velocity_tolerance` | Maximum joint velocity (rad/s) allowed when independently accepting a completed trajectory whose ROS result reply is missing. |
 | `execution.allowed_start_tolerance` | Maximum joint-position error (rad) between current state and trajectory start before execution is blocked. |
 | `execution.allowed_end_tolerance` | Maximum joint-position error (rad) at the end of execution before the result is considered a failure. |
 | `execution.joint_trajectory_controller` | ROS 2 controller action name used to send trajectories (per-arm). |
@@ -127,7 +129,7 @@ Shared defaults live in `common_manipulation_interface`; per-arm sections
 | --- | --- |
 | `test_object_attached.enable` | If `false`, skip the post-grasp effort check. |
 | `test_object_attached.joint_name` | Joint whose effort is sampled for attachment detection. |
-| `test_object_attached.effort_threshold` | Effort threshold (Nm) compared with `greater_than` to confirm attachment. |
+| `test_object_attached.effort_threshold` | On the physical UR driver, this is measured joint motor current (A), not joint torque. No change to the numerical threshold. The separate end-effector wrench reports forces in N and torques in N·m. |
 | `detach_velocity_scaling_factor` | Velocity scaling (0–1) applied when detaching an object from its mount. |
 | `skip_idle_on_return` | If `true`, skip moving to the idle pose when returning from the presented state. |
 | `skip_fetched_on_fetch` | If `true`, skip the fetched pose when the object is already beyond the pre-fetch waypoint. |

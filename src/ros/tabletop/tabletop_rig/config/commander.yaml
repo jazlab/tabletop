@@ -125,6 +125,8 @@
         required_time: 0.5
         # Maximum age (seconds) of the last TeensySensor message before the
         # sensor is considered stale and safe_to_execute returns False.
+        # After startup a host-monotonic receipt gap this long also latches
+        # a fatal stop of BOTH robots (including outside presentation).
         max_sensor_delay: 0.1
         # When true, robot motion additionally requires BOTH arm locks engaged
         # (not just the safety laser); default false preserves current
@@ -190,11 +192,44 @@
         # Fallback pipeline if fast_pipeline fails (e.g. OMPL RRT*).
         fallback_pipeline: aps_rrt_star
         # Default maximum planning attempts per request (overridable per-request).
-        default_max_attempts: 3
+        default_max_attempts: 5
+        # Hard attached-object transitions can need more OMPL samples.
+        fetched_max_attempts: 5
         # Exponential backoff multiplier applied to planning timeouts on retry.
         default_exp_backoff_factor: 2.0
         # Cap on the backoff delay (seconds) between planning retries.
         max_backoff_time: 1.0
+      # Conditional recovery used only after normal fetch planning is exhausted.
+      # It does not alter successful paths or their execution speed.
+      fetch_recovery:
+        enable: true
+        # Planning attempts for the one recovery-waypoint move.
+        max_attempts: 5
+        # Existing arm-specific SRDF state used to escape a difficult direct
+        # previous-mount -> PRE_FETCH transition.
+        pre_fetch_transit_goal: idle
+        # Extra outward/upward clearance while an object is attached before
+        # retrying the common FETCHED goal.
+        fetched_clearance_offset: [0.22, 0.0, -0.18]
+      # The first move toward a mount after Commander starts gets a gentler
+      # acceleration ramp. This targets launch-time UR joint-torque stops only;
+      # after the first PRE_FETCH succeeds, all normal task motions use their
+      # existing full-speed scaling. Velocity remains uncapped so the change is
+      # limited to the acceleration/deceleration ramps.
+      startup_pre_fetch_scaling:
+        velocity_scaling_factor: 1.0
+        acceleration_scaling_factor: 0.3
+      # Object-specific handling for a mount departure that repeatedly reached
+      # the UR joint-torque safety window. This affects only the move from
+      # POST_FETCH to FETCHED for the listed object; every other object and
+      # manipulation stage retains the normal 1.0 scaling factors.
+      fetch_departure_overrides:
+        small_object_14:
+          # First continue outward/downward from POST_FETCH along a short
+          # Cartesian segment before planning to the common FETCHED pose.
+          clearance_offset: [0.22, 0.0, -0.18]
+          velocity_scaling_factor: 0.8
+          acceleration_scaling_factor: 0.6
       trajectory_cache:
         # Root directory for cached trajectories; $TABLETOP_CACHE_DIR is set in setup.bash.
         base_dir: $TABLETOP_CACHE_DIR/trajectory_cache
@@ -223,6 +258,14 @@
         allowed_duration_scaling: 1.5
         # Additional seconds added to the scaled duration window (seconds).
         allowed_duration_margin: 0.5
+        # If the controller has already reported SUCCEEDED when the execution
+        # window expires, allow its ROS action result response a short delivery
+        # grace period. This does not extend motion or mask an active/stuck goal.
+        result_delivery_grace: 2.0
+        # A missing result response may be accepted after the grace period only
+        # when the controller reports SUCCEEDED and every arm joint is this close
+        # to stationary at the expected endpoint.
+        result_recovery_velocity_tolerance: 0.01 # radians/second
         # Maximum joint-position error (radians) between current state and trajectory
         # start state before execution is blocked.
         allowed_start_tolerance: 0.02 # radians
@@ -240,7 +283,7 @@
         object_id: test_object
         # Number of JointState samples to collect during the check window.
         num_samples: 2500
-        # Elbow joint effort threshold (Nm); compared with greater_than flag.
+        # Physical UR driver joint effort is motor current (A), not torque.
         effort_threshold: -1.615
         # If false, effort must be less than effort_threshold to confirm attachment.
         greater_than: false
@@ -248,7 +291,7 @@
       # to reduce impact forces during release.
       detach_velocity_scaling_factor: 0.3
       # If true, skip moving to the idle pose when returning from the presented state.
-      skip_idle_on_return: false
+      skip_idle_on_return: true
       # If true, skip moving to the fetched pose when fetching an object that is
       # already beyond the pre_fetch waypoint.
       skip_fetched_on_fetch: false
@@ -443,6 +486,15 @@
       planning:
         # Default link used to evaluate end-effector poses for this arm.
         default_pose_link: right_eef
+      # Keep full velocity and reduce only this repeatable right-arm mount
+      # transit to an effective 12 rad/s^2 (14 * 0.857142857).
+      pre_fetch_from_idle_overrides:
+        small_object_26:
+          velocity_scaling_factor: 1.0
+          acceleration_scaling_factor: 0.857142857
+      # Presentation entry/exit use normal request scaling, including for
+      # big_object_6. The right-base model limit is already 2.4 rad/s;
+      # a second 0.75 multiplier would unnecessarily lower it to 1.8 rad/s.
       execution:
         # ROS 2 controller action name used to send trajectories to the right arm.
         joint_trajectory_controller: right_scaled_joint_trajectory_controller
@@ -510,6 +562,9 @@
         # Maximum times a manipulation action is retried after an interruption
         # (e.g. safety stop, execution rejection) before raising an exception.
         max_attempts: 3
+        # Maximum UR program/controller restoration cycles for one laser
+        # interruption. A new beam break during restoration restarts the cycle.
+        max_controller_recovery_attempts: 5
       reset:
         # Maximum times the reset coroutine is retried before giving up.
         max_attempts: 5

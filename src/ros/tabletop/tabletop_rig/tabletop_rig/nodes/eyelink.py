@@ -19,7 +19,11 @@ Actions provided:
 Topics published:
     ~/sample: Individual Eyelink sample messages (if not batched).
     ~/sample_array: Batched array of Eyelink samples (if batched mode).
+    ~/ttl_input: Passive EyeLink input-port status during idle and retrieval.
     /predicted_markers: Gaze estimation predictions (if model enabled).
+
+Services provided:
+    ~/session_recording: Start or finalize a recorder-owned EDF capture.
 
 Parameters:
     tracker_address: IP address of the Eyelink host PC.
@@ -37,11 +41,17 @@ Example:
 """
 
 import argparse
+import base64
+import json
 import os
+import tempfile
 import threading
+import time
 from collections import deque
 from copy import copy
+from dataclasses import asdict, dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import debugpy
@@ -53,13 +63,17 @@ import torch
 import yaml
 from geometry_msgs.msg import Point
 from mocap4r2_msgs.msg import Marker, Markers
+from rclpy._rclpy_pybind11 import RCLError
 from rclpy.action.server import (
     ActionServer,
     CancelResponse,
     GoalResponse,
     ServerGoalHandle,
 )
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.callback_groups import (
+    MutuallyExclusiveCallbackGroup,
+    ReentrantCallbackGroup,
+)
 from rclpy.event_handler import (
     PublisherEventCallbacks,
     QoSPublisherMatchedInfo,
@@ -67,11 +81,13 @@ from rclpy.event_handler import (
 from rclpy.exceptions import InvalidHandle, ParameterNotDeclaredException
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.time import Time
+from std_msgs.msg import UInt16
+from std_srvs.srv import Trigger
 from tabletop_interfaces.action import EyelinkSmoothPursuit
 from tabletop_interfaces.msg import Eyelink as EyelinkMsg
-from tabletop_interfaces.msg import EyelinkArray as EyelinkArrayMsg
+from tabletop_interfaces.msg import EyelinkBatch as EyelinkBatchMsg
+from tabletop_interfaces.srv import EyelinkSessionRecording
 
-from tabletop_py.gaze.edf import edf_to_csv
 from tabletop_py.gaze.preprocess import (
     EYELINK_DATA_COLS,
     calculate_eyelink_speed,
@@ -87,12 +103,14 @@ from tabletop_py.gaze.utils import (
 from tabletop_py.utils.common import dict_update_recursive
 from tabletop_rig.executors import ErrorHandlingMultiThreadedExecutor
 from tabletop_rig.nodes.base import BaseNode
+from tabletop_rig.utils.eyelink_csv import EyeLinkCSVWorker
+from tabletop_rig.utils.recording_storage import validate_recording_environment
 from tabletop_rig.utils.ros import seconds_from_ros_time
 
 try:
     PYLINK_AVAILABLE = True
     from pylink import EyeLink as EyeLinkTracker
-    from pylink.constants import MISSING_DATA
+    from pylink.constants import MISSING_DATA, SAMPLE_TYPE
     from pylink.tracker import Sample, SampleData
 except ImportError:
     PYLINK_AVAILABLE = False
@@ -100,6 +118,7 @@ except ImportError:
     type Sample = Any
     type SampleData = Any
     MISSING_DATA = -32768
+    SAMPLE_TYPE = 200
 
 
 class DataFileReceiveError(Exception):
@@ -124,6 +143,127 @@ class EyeAvailable(Enum):
     LEFT_EYE = 0
     RIGHT_EYE = 1
     BINOCULAR = 2
+
+
+@dataclass
+class EyelinkRetrievalStats:
+    """Per-session counters for detecting loss in the online sample stream."""
+
+    samples: int = 0
+    tracker_gap_events: int = 0
+    estimated_missing_samples: int = 0
+    max_missing_samples: int = 0
+    non_sample_items: int = 0
+    invalid_sample_items: int = 0
+    timestamp_discontinuities: int = 0
+    batches: int = 0
+    published_samples: int = 0
+    partial_batches: int = 0
+    _last_tracker_time_ms: int | None = None
+    first_tracker_time_ms: int | None = None
+    expected_period_ms: int | None = None
+
+    def observe_sample(
+        self, tracker_time_ms: int, expected_period_ms: int
+    ) -> int:
+        """Record one tracker timestamp and return estimated skipped samples."""
+        missing = 0
+        if self.samples == 0:
+            self.first_tracker_time_ms = tracker_time_ms
+            self.expected_period_ms = expected_period_ms
+        if self._last_tracker_time_ms is not None:
+            delta_ms = tracker_time_ms - self._last_tracker_time_ms
+            if delta_ms <= 0:
+                self.timestamp_discontinuities += 1
+            elif delta_ms > expected_period_ms:
+                missing = max(round(delta_ms / expected_period_ms) - 1, 0)
+                if missing:
+                    self.tracker_gap_events += 1
+                    self.estimated_missing_samples += missing
+                    self.max_missing_samples = max(
+                        self.max_missing_samples, missing
+                    )
+        self._last_tracker_time_ms = tracker_time_ms
+        self.samples += 1
+        return missing
+
+
+class EyelinkSampleBatcher:
+    """Collect samples into bounded batches without inventing padding data."""
+
+    def __init__(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        self.batch_size = batch_size
+        self._samples: list[EyelinkMsg] = []
+
+    def __len__(self) -> int:
+        return len(self._samples)
+
+    def add(self, sample: EyelinkMsg) -> list[EyelinkMsg] | None:
+        """Add a sample and return a full batch when one is ready."""
+        self._samples.append(sample)
+        if len(self._samples) < self.batch_size:
+            return None
+        batch = self._samples
+        self._samples = []
+        return batch
+
+    def flush(self) -> list[EyelinkMsg]:
+        """Return and clear the final partial batch."""
+        batch = self._samples
+        self._samples = []
+        return batch
+
+
+def drain_eyelink_buffer(tracker: Any) -> tuple[list[Any], int, int]:
+    """Drain every currently buffered EyeLink sample in arrival order.
+
+    Returns the samples, number of non-sample events, and number of malformed
+    sample items. Unlike ``getNewestSample()``, this preserves samples that
+    accumulated while the Python process was briefly descheduled.
+    """
+    samples: list[Any] = []
+    non_sample_items = 0
+    invalid_sample_items = 0
+    while (data_type := tracker.getNextData()) != 0:
+        if data_type != SAMPLE_TYPE:
+            non_sample_items += 1
+            continue
+        sample = tracker.getFloatData()
+        if sample is None or not isinstance(sample, Sample):  # type: ignore
+            invalid_sample_items += 1
+            continue
+        samples.append(sample)
+    return samples, non_sample_items, invalid_sample_items
+
+
+def _reserve_tracker_edf(session: Path) -> str:
+    """Reserve an 8-character EyeLink Host name across container restarts."""
+    capture = session / "eyelink_capture.json"
+    if capture.exists():
+        raise RuntimeError(
+            f"EyeLink capture already reserved; check {capture}"
+        )
+    registry = session.parent / ".eyelink-edf-names"
+    registry.mkdir(exist_ok=True)
+    while True:
+        name = (
+            "T" + base64.b32encode(os.urandom(5)).decode("ascii")[:7] + ".edf"
+        )
+        try:
+            with (registry / name).open("x", encoding="utf-8") as marker:
+                marker.write(session.name + "\n")
+        except FileExistsError:
+            continue
+        break
+    with capture.open("x", encoding="utf-8") as report:
+        json.dump(
+            {"tracker_edf_name": name, "session_id": session.name}, report
+        )
+        report.flush()
+        os.fsync(report.fileno())
+    return name
 
 
 class EyelinkMessageQueue:
@@ -199,6 +339,13 @@ class Eyelink(BaseNode):
         "wait_for_data_timeout": 0.1,  # seconds
         "sample_rate": 1000,  # Hz
         "publish_batched": True,
+        "publish_batch_size": 50,
+        "publish_batch_max_latency": 0.01,  # seconds
+        "ttl_status_rate": 10.0,  # Hz; change-driven edges publish immediately
+        "ttl_idle_poll_rate": 100.0,  # Hz; disabled during sample retrieval
+        "ttl_idle_button": 1,  # EyeLink Host button mapped to status pin 12
+        "ttl_idle_value": 127,  # Parallel-port status byte while idle
+        "ttl_asserted_value": 95,  # Status bit 5 active-low
         "link_sample_data": "LEFT,RIGHT,RAW,AREA,INPUT,STATUS",
         "file_sample_data": "LEFT,RIGHT,RAW,AREA,INPUT,STATUS",
         "file_event_filter": "null",
@@ -258,6 +405,14 @@ class Eyelink(BaseNode):
             )
             self.tracker.stopRecording()
             self._close_data_file(save=False)
+            # Initialize current button-state updates without enabling pylink's
+            # eight-event key/button queue. The idle TTL monitor reads the
+            # state bit directly and therefore must not fill that queue.
+            self.tracker.flushKeybuttons(0)
+            self.log(
+                "Initialized EyeLink idle TTL state monitoring without "
+                "button-event queuing"
+            )
         else:
             self.log("Simulating eyelink data...")
 
@@ -277,18 +432,32 @@ class Eyelink(BaseNode):
         self.stop_sample_retrieval_event.set()
 
         # Set by start_retrieval once hardware recording is confirmed active;
-        # the retrieval loop waits on it before draining the tracker's stale
-        # pre-recording buffer (see sample_retrieval_loop). Cleared on stop.
+        # the retrieval loop waits on it before consuming live samples. Stale
+        # tracker data is cleared before startRecording(). Cleared on stop.
         self._recording_active = threading.Event()
 
         self._goal_lock = threading.Lock()
         self._goal_ongoing = False
 
-        self._retrieval_lock = threading.Lock()
+        self._retrieval_lock = threading.RLock()
         self._retrieving = False
 
         self._subscribers_lock = threading.Lock()
         self._has_subscribers = False
+
+        self._active_session_dir: str | None = None
+        self._finished_session_name: str | None = None
+        self._last_retrieval_stats: EyelinkRetrievalStats | None = None
+        self._last_finalization_error: str | None = None
+        self._csv_worker: EyeLinkCSVWorker | None = None
+
+        # The passive TTL topic never participates in subscriber-driven
+        # retrieval. During idle it is fed by a low-rate button-state poll;
+        # during retrieval the raw sample input field is authoritative.
+        self._last_ttl_input: int | None = None
+        self._last_ttl_publish_at = 0.0
+        self._last_ttl_idle_poll_error_at = 0.0
+        self._ttl_idle_poll_started = False
 
     def init_gaze_estimation(self) -> None:
         """Initialize the neural network gaze estimation model.
@@ -367,12 +536,42 @@ class Eyelink(BaseNode):
         Creates services for recording control, the smooth pursuit action
         server, and optionally the gaze estimation publisher and timer.
         """
+        self.ttl_input_publisher = self.create_publisher(
+            UInt16, "~/ttl_input", 10
+        )
+        ttl_idle_poll_rate = float(self.param("ttl_idle_poll_rate"))
+        ttl_idle_button = int(self.param("ttl_idle_button"))
+        if ttl_idle_poll_rate <= 0:
+            raise ValueError("ttl_idle_poll_rate must be positive")
+        if not 1 <= ttl_idle_button <= 8:
+            raise ValueError("ttl_idle_button must be between 1 and 8")
+        self.ttl_idle_timer = self.create_timer(
+            1.0 / ttl_idle_poll_rate,
+            self._poll_idle_ttl_input,
+            callback_group=ReentrantCallbackGroup(),
+        )
+
+        # The recorder opens and finalizes a named session independently of
+        # DDS matched events. Keep the legacy trigger for live-only uses.
+        self.session_recording_service = self.create_service(
+            EyelinkSessionRecording,
+            "~/session_recording",
+            self.session_recording_callback,
+            callback_group=MutuallyExclusiveCallbackGroup(),
+        )
+        self.stop_recording_service = self.create_service(
+            Trigger,
+            "~/stop_recording",
+            self.stop_recording_callback,
+            callback_group=ReentrantCallbackGroup(),
+        )
+
         event_callbacks = PublisherEventCallbacks(
             matched=self.sample_publisher_matched_callback
         )
         if self.param("publish_batched"):
             self.sample_publisher = self.create_publisher(
-                EyelinkArrayMsg,
+                EyelinkBatchMsg,
                 "~/sample_array",
                 10,
                 callback_group=MutuallyExclusiveCallbackGroup(),
@@ -423,6 +622,36 @@ class Eyelink(BaseNode):
     @property
     def session_bag_dir(self) -> str | None:
         return self.param("session_bag_dir")
+
+    def _validate_session_bag_dir(self, session_name: str) -> str:
+        """Resolve and sanity-check the recorder-created session directory."""
+        session_bag_dir = self.session_bag_dir
+        if not session_bag_dir or not os.path.isdir(session_bag_dir):
+            raise RuntimeError(
+                f"EyeLink session directory is unavailable: {session_bag_dir!r}"
+            )
+
+        resolved = os.path.realpath(session_bag_dir)
+        if os.path.basename(resolved) != session_name:
+            raise RuntimeError(
+                f"EyeLink session directory {resolved!r} does not match "
+                f"recorder session {session_name!r}"
+            )
+        validate_recording_environment(resolved)
+
+        try:
+            link_age = time.time() - os.lstat(session_bag_dir).st_mtime
+        except OSError as exc:
+            raise RuntimeError(
+                f"Cannot inspect EyeLink session directory {session_bag_dir}"
+            ) from exc
+        if link_age > 300:
+            raise RuntimeError(
+                f"EyeLink session link {session_bag_dir} is {link_age:.0f}s old. "
+                "The EyeLink container probably still has a stale bag mount; "
+                "recreate it with `docker compose up -d --force-recreate eyelink`."
+            )
+        return resolved
 
     @property
     def goal_ongoing(self) -> bool:
@@ -534,87 +763,144 @@ class Eyelink(BaseNode):
     def _open_data_file(self) -> None:
         """Open an EDF data file on the Eyelink host PC.
 
-        Creates 'last.edf' on the Eyelink PC to store sample data.
+        Uses the session's reserved tracker filename (8-character EDF stem).
         Configures data collection parameters from node settings.
         """
         self.log("Opening data file")
-        edf_file_name = "last.edf"
-        self.tracker.openDataFile(edf_file_name)
-        try:
-            preamble_text = "RECORDED BY EyeLink ROS Node"
-            self.tracker.sendCommand(
-                f"add_file_preamble_text '{preamble_text}'"
+        result = self.tracker.openDataFile(self._tracker_edf_name)
+        if isinstance(result, int) and result != 0:
+            raise RuntimeError(
+                f"EyeLink Host failed to open {self._tracker_edf_name}: {result}"
             )
+        self.tracker.sendCommand(
+            "add_file_preamble_text 'RECORDED BY EyeLink ROS Node'"
+        )
+        self._configure_sample_data(save=True)
 
-            self.tracker.setPupilSizeDiameter("YES")
-
-            for key in [
-                "file_sample_data",
-                "link_sample_data",
-                "file_event_filter",
-                "link_event_filter",
-                "file_event_data",
-                "link_event_data",
-            ]:
+    def _configure_sample_data(self, *, save: bool) -> None:
+        self.tracker.setPupilSizeDiameter("YES")
+        for field in ("sample_data", "event_filter", "event_data"):
+            for stream in ("file", "link") if save else ("link",):
+                key = f"{stream}_{field}"
                 value = self.param(key)
                 if value is not None:
                     self.tracker.sendCommand(f"{key} = {value}")
-        except:
-            self._close_data_file(save=False)
-            raise
 
-    def _close_data_file(self, *, save: bool) -> None:
+    def _close_data_file(self, *, save: bool) -> str | None:
         """Close the EDF file and transfer to local machine.
 
         Stops recording, closes the file on the Eyelink PC, transfers
-        it to the local session directory, and converts to CSV format.
+        it to the local session directory. CSV is derived separately, after
+        capture finalization and bag closure.
 
         Raises:
             DataFileReceiveError: If file transfer fails.
-            DataFileConversionError: If EDF to CSV conversion fails.
         """
         self.log("Closing data file")
         self.tracker.setOfflineMode()
         self.tracker.closeDataFile()
 
         if not save:
-            return
+            return None
 
-        if self.session_bag_dir is None or not os.path.exists(
-            self.session_bag_dir
-        ):
+        # Pin transfer/report paths to the session that began retrieval, not
+        # the mutable latest symlink (also makes exported provenance stable).
+        session_dir = (
+            getattr(self, "_active_session_dir", None) or self.session_bag_dir
+        )
+        if session_dir is None or not os.path.exists(session_dir):
             self.log(
                 f"session_bag_dir ({self.session_bag_dir}) not provided or "
                 f"does not exist, skipping data file transfer",
                 severity="WARN",
             )
-            return
+            return None
 
-        received_dir = os.path.join(self.session_bag_dir, "eyelink_received")
+        received_dir = os.path.join(session_dir, "eyelink_received")
         edf_path = os.path.join(received_dir, "last.edf")
 
         if os.path.exists(edf_path):
-            self.log(
-                f"{edf_path} already exists, skipping data file transfer",
-                severity="WARN",
+            raise DataFileReceiveError(
+                f"{edf_path} already exists; refusing to overwrite saved EDF"
             )
-            return
 
         os.makedirs(received_dir, exist_ok=True)
-        edf_path = os.path.join(received_dir, "last.edf")
+        # A failed transfer must not leave a partial file named last.edf.
         try:
-            self.tracker.receiveDataFile("last.edf", edf_path)
+            with tempfile.TemporaryDirectory(
+                prefix=".edf-transfer-", dir=received_dir
+            ) as staging:
+                temporary_path = os.path.join(staging, "last.edf")
+                result = self.tracker.receiveDataFile(
+                    getattr(self, "_tracker_edf_name", "last.edf"),
+                    temporary_path,
+                )
+                if isinstance(result, int) and result < 0:
+                    raise RuntimeError(f"EDF transfer returned {result}")
+                size = os.path.getsize(temporary_path)
+                if size == 0:
+                    raise RuntimeError("EDF transfer produced an empty file")
+                if isinstance(result, int) and result > 0 and result != size:
+                    raise RuntimeError(
+                        f"EDF transfer size mismatch: {result} reported, {size} saved"
+                    )
+                os.replace(temporary_path, edf_path)
         except Exception as e:
             raise DataFileReceiveError("Error receiving EDF file") from e
 
         self.log(f"Received EDF data file and saved to {edf_path}")
+        return edf_path
 
+    def _write_retrieval_report(
+        self, edf_path: str | None, error: str | None = None
+    ) -> bool:
+        """Persist source-side counters beside the session bag."""
+        if self._active_session_dir is None:
+            return False
+
+        stats = None
+        if self._last_retrieval_stats is not None:
+            stats = asdict(self._last_retrieval_stats)
+            stats["last_tracker_time_ms"] = stats.pop(
+                "_last_tracker_time_ms", None
+            )
+        report = {
+            "status": "error" if error else "complete",
+            "error": error,
+            "edf_path": edf_path,
+            "tracker_edf_name": getattr(self, "_tracker_edf_name", None),
+            "edf_saved": bool(edf_path and os.path.isfile(edf_path)),
+            "stats": stats,
+            "csv_conversion_report": os.path.join(
+                self._active_session_dir, "eyelink_conversion.json"
+            ),
+        }
+        report_path = os.path.join(
+            self._active_session_dir, "eyelink_integrity.json"
+        )
+        temporary_path = f"{report_path}.tmp"
         try:
-            csv_file_name = edf_to_csv(edf_path)
-        except Exception as e:
-            raise DataFileConversionError("Error converting EDF to CSV") from e
+            with open(temporary_path, "w", encoding="utf-8") as file:
+                json.dump(report, file, indent=2, sort_keys=True)
+                file.write("\n")
+            os.replace(temporary_path, report_path)
+            self.log(f"Wrote EyeLink integrity report: {report_path}")
+            return True
+        except OSError as exc:
+            self.log(
+                f"Could not write EyeLink integrity report: {exc}",
+                severity="ERROR",
+            )
+            return False
 
-        self.log(f"Converted EDF to CSV: {csv_file_name}")
+    def _queue_csv_conversion(self, edf_path: str) -> None:
+        """Keep derived-file work outside capture finalization and ROS callbacks."""
+        if self._csv_worker is None:
+            self._csv_worker = EyeLinkCSVWorker()
+        self._csv_worker.submit(edf_path)
+        self.log(
+            f"Queued separate CSV conversion after bag closure: {edf_path}"
+        )
 
     def _start_sample_retrieval_loop(self) -> None:
         """Start the background sample retrieval task.
@@ -630,6 +916,8 @@ class Eyelink(BaseNode):
 
         self.message_queue.clear()
         self._recording_active.clear()
+        self._last_retrieval_stats = None
+        self._last_finalization_error = None
 
         self.stop_sample_retrieval_event.clear()
         # self.sample_retrieval_future = self.tpe.submit(
@@ -654,22 +942,24 @@ class Eyelink(BaseNode):
         self.stop_sample_retrieval_event.set()
         self._recording_active.clear()
         if hasattr(self, "sample_retrieval_future"):
-            try:
-                self.sample_retrieval_future.result()
-            except Exception as e:
-                self.log(
-                    f"Error in sample retrieval loop during stop: {type(e).__name__}: {e}",
-                    severity="ERROR",
-                )
-            finally:
-                del self.sample_retrieval_future
+            future = self.sample_retrieval_future
+            deadline = time.monotonic() + 10.0
+            # rclpy.Future.result() is nonblocking even while a task is pending.
+            # Do not acknowledge finalization before the final batch is flushed.
+            while not future.done():
+                if future.cancelled() or time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "EyeLink sample drain did not complete within 10 seconds"
+                    )
+                time.sleep(0.001)
+            future.result()
+            del self.sample_retrieval_future
 
-    def start_retrieval(self) -> None:
+    def start_retrieval(self, session_dir: str | None = None) -> None:
         """Start recording eye-gaze samples from the Eyelink tracker.
 
-        Opens the EDF data file, begins the sample retrieval loop,
-        and starts hardware recording. Initializes gaze estimation
-        timer if model is available.
+        Starts the sample loop, hardware retrieval and gaze estimation.
+        Only recorder-owned retrieval (session_dir set) opens an EDF.
 
         Raises:
             RuntimeError: If recording fails to start or eye availability
@@ -685,11 +975,30 @@ class Eyelink(BaseNode):
                 )
                 return
 
-            # Data file must be opened before starting recording
-            if not self.simulate:
-                self._open_data_file()
+            if self._last_finalization_error is not None:
+                raise RuntimeError(
+                    "Previous EyeLink capture was not finalized; refusing to "
+                    "start a new recording and overwrite the tracker EDF: "
+                    f"{self._last_finalization_error}"
+                )
+
+            if not self.simulate and session_dir is not None:
+                # Reserve durably before asking the Host PC to open a file.
+                # A fresh process opening a different session cannot overwrite
+                # a previous session's untransferred EDF.
+                self._tracker_edf_name = _reserve_tracker_edf(
+                    Path(session_dir)
+                )
             try:
-                # Start sample retrieval loop in separate thread
+                if not self.simulate:
+                    if session_dir is not None:
+                        self._open_data_file()
+                    else:
+                        self._configure_sample_data(save=False)
+                    # Clear stale data before recording; clearing afterward can
+                    # discard valid samples from the new session.
+                    self.tracker.resetData()
+                # Start the retrieval loop; it waits for recording to be active.
                 self._start_sample_retrieval_loop()
                 try:
                     if self.simulate:
@@ -701,7 +1010,9 @@ class Eyelink(BaseNode):
                         self.log("Starting recording")
                         self.tracker.setOfflineMode()
                         if (
-                            ret := self.tracker.startRecording(1, 0, 1, 0)
+                            ret := self.tracker.startRecording(
+                                int(session_dir is not None), 0, 1, 0
+                            )
                         ) != 0:
                             raise RuntimeError(
                                 f"Eyelink start recording failed with error code: {ret}"
@@ -725,23 +1036,27 @@ class Eyelink(BaseNode):
                     self._stop_sample_retrieval_loop()
                     raise
 
-                # Recording (or simulation) is up: release the retrieval loop so
-                # it can drain the tracker's stale pre-recording buffer.
+                # Recording (or simulation) is up: release the retrieval loop.
                 self._recording_active.set()
             except Exception:
                 # startRecording() succeeded before the inner failure, so stop it
                 # here to stay symmetric with stop_retrieval's cleanup.
-                self.tracker.stopRecording()
-                self._close_data_file(save=False)
+                if not self.simulate:
+                    self.tracker.stopRecording()
+                    if session_dir is not None:
+                        self._close_data_file(save=False)
+                    else:
+                        self.tracker.setOfflineMode()
                 raise
 
             # Start gaze_estimation_timer
             if hasattr(self, "gaze_estimation_timer"):
                 self.gaze_estimation_timer.reset()
 
+            self._active_session_dir = session_dir
             self._retrieving = True
 
-    def stop_retrieval(self, force: bool = False) -> None:
+    def stop_retrieval(self, force: bool = False) -> bool:
         """Stop recording eye-gaze samples and close the data file.
 
         Halts the sample retrieval loop and closes the EDF file on the
@@ -759,14 +1074,19 @@ class Eyelink(BaseNode):
                     "Not retrieving, skipping sample retrieval stop",
                     severity="WARN",
                 )
-                return
+                return self._last_finalization_error is None
 
-            if not force and (self.goal_ongoing or self.has_subscribers):
+            session_dir = self._active_session_dir
+            if not force and (
+                session_dir is not None
+                or self.goal_ongoing
+                or self.has_subscribers
+            ):
                 self.log(
                     "Retrieval still needed, can't stop yet",
                     severity="WARN",
                 )
-                return
+                return False
 
             # Stop gaze_estimation_timer
             if hasattr(self, "gaze_estimation_timer"):
@@ -776,24 +1096,163 @@ class Eyelink(BaseNode):
                     pass
 
             # Stop sample retrieval before stopping recording
-            self._stop_sample_retrieval_loop()
+            try:
+                self._stop_sample_retrieval_loop()
+            except Exception as exc:
+                self._last_finalization_error = f"Sample drain failed: {exc}"
+                if session_dir is not None:
+                    self._write_retrieval_report(
+                        None, self._last_finalization_error
+                    )
+                self.log(self._last_finalization_error, severity="ERROR")
+                # Keep the retrieval state/future for a subsequent stop attempt;
+                # never start a second retrieval loop over an unconfirmed drain.
+                return False
 
+            edf_path = None
+            report_error = None
             if self.simulate:
                 self.log(
                     "Simulating eyelink, skipping recording stop",
                     severity="WARN",
                 )
             else:
-                self.tracker.stopRecording()
                 try:
-                    self._close_data_file(save=True)
-                except (DataFileReceiveError, DataFileConversionError) as e:
+                    self.tracker.stopRecording()
+                    if session_dir is not None:
+                        edf_path = self._close_data_file(save=True)
+                        if edf_path is None:
+                            raise DataFileReceiveError(
+                                "EDF was not saved to a session directory"
+                            )
+                    else:
+                        self.tracker.setOfflineMode()
+                except Exception as e:
+                    report_error = f"{type(e).__name__}: {e}"
                     self.log(
-                        f"Error processing datafile: {type(e).__name__}: {e}",
+                        f"Error processing datafile: {report_error}",
                         severity="ERROR",
+                    )
+                if (
+                    session_dir is not None
+                    and not self._write_retrieval_report(
+                        edf_path, report_error
+                    )
+                ):
+                    report_error = (
+                        report_error
+                        or "Could not persist EyeLink integrity report"
                     )
 
             self._retrieving = False
+            self._last_finalization_error = report_error
+            if session_dir is not None and report_error is None:
+                self._finished_session_name = os.path.basename(session_dir)
+                self._active_session_dir = None
+            if edf_path and report_error is None:
+                try:
+                    self._queue_csv_conversion(edf_path)
+                except Exception as exc:
+                    # Capture finalization already succeeded. A derived-file
+                    # scheduling failure must not masquerade as EDF/data loss.
+                    self.log(
+                        f"EDF saved; could not queue CSV conversion: {exc}",
+                        severity="ERROR",
+                    )
+            return report_error is None
+
+    def _start_session_recording(self, name: str) -> None:
+        if self._last_finalization_error is not None:
+            raise RuntimeError(
+                "Previous EyeLink capture was not finalized; preserve "
+                f"the tracker EDF: {self._last_finalization_error}"
+            )
+        if self._active_session_dir is not None:
+            return  # A repeated start for the same session is idempotent.
+        session_dir = (
+            name if self.simulate else self._validate_session_bag_dir(name)
+        )
+        if self._finished_session_name == name or (
+            not self.simulate
+            and os.path.exists(
+                os.path.join(session_dir, "eyelink_received", "last.edf")
+            )
+        ):
+            raise RuntimeError(f"EyeLink session {name} was already finalized")
+        if self._retrieving and not self.stop_retrieval(force=True):
+            raise RuntimeError(self._last_finalization_error)
+        self.start_retrieval(session_dir)
+
+    def session_recording_callback(
+        self,
+        request: EyelinkSessionRecording.Request,
+        response: EyelinkSessionRecording.Response,
+    ) -> EyelinkSessionRecording.Response:
+        """Start or finalize only the recorder-owned session named in the request."""
+        name = request.session_name
+        try:
+            if (
+                not name.startswith("session_")
+                or os.path.basename(name) != name
+            ):
+                raise ValueError(
+                    "Expected a recorder-created EyeLink session name"
+                )
+            with self._retrieval_lock:
+                active = self._active_session_dir
+                if active is not None and os.path.basename(active) != name:
+                    raise RuntimeError(
+                        f"EyeLink is owned by another session: {active}"
+                    )
+                if request.start:
+                    self._start_session_recording(name)
+                    response.success = True
+                    response.message = f"EyeLink recording started for {name}"
+                elif active is not None:
+                    response.success = self.stop_retrieval(force=True)
+                    if not response.success:
+                        response.message = (
+                            "EyeLink finalization failed: "
+                            f"{self._last_finalization_error}"
+                        )
+                    elif self.simulate:
+                        response.message = "Simulated EyeLink samples drained"
+                    else:
+                        response.message = "EyeLink samples drained and EDF/integrity report saved; CSV is separate"
+                elif self._finished_session_name == name:
+                    response.success = True
+                    response.message = (
+                        f"EyeLink session {name} already finalized"
+                    )
+                else:
+                    raise RuntimeError(f"No EyeLink recording for {name}")
+        except Exception as exc:
+            response.success = False
+            response.message = str(exc)
+            self.log(response.message, severity="ERROR")
+        return response
+
+    def stop_recording_callback(
+        self, _request: Trigger.Request, response: Trigger.Response
+    ) -> Trigger.Response:
+        """Legacy stop for standalone live retrieval only."""
+        try:
+            with self._retrieval_lock:
+                if self._active_session_dir is not None:
+                    raise RuntimeError(
+                        "Use the named session service to finalize a recording"
+                    )
+                response.success = self.stop_retrieval(force=True)
+                response.message = (
+                    "EyeLink live retrieval stopped"
+                    if response.success
+                    else f"EyeLink live retrieval stop failed: {self._last_finalization_error}"
+                )
+        except Exception as exc:
+            response.success = False
+            response.message = f"EyeLink finalization failed: {exc}"
+            self.log(response.message, severity="ERROR")
+        return response
 
     ###########################################################################
     # Sample retrieval
@@ -880,131 +1339,300 @@ class Eyelink(BaseNode):
             + (mask == 2) * min_pos
         )
 
-        msg.left_x = masked_pos[0]
-        msg.left_y = masked_pos[1]
-        msg.left_pupil = np.random.choice(
-            [5000, MISSING_DATA], p=[p_normal + p_saccate, p_missing]
+        msg.left_x, msg.left_y, msg.right_x, msg.right_y = map(
+            float, masked_pos
         )
-        msg.right_x = masked_pos[2]
-        msg.right_y = masked_pos[3]
-        msg.right_pupil = np.random.choice(
-            [5000, MISSING_DATA], p=[p_normal + p_saccate, p_missing]
+        msg.left_pupil = float(
+            np.random.choice(
+                [5000, MISSING_DATA], p=[p_normal + p_saccate, p_missing]
+            )
         )
-        msg.input = int(np.random.choice([255, 247]))
+        msg.right_pupil = float(
+            np.random.choice(
+                [5000, MISSING_DATA], p=[p_normal + p_saccate, p_missing]
+            )
+        )
+        # Match the real rig's active-low sync input on parallel-port status
+        # pin 12 (status bit 5): 127 idle, 95 asserted.
+        msg.input = int(np.random.choice([127, 95]))
 
         return msg
 
-    def sample_retrieval_loop(self) -> None:
-        """Main loop for retrieving samples from the tracker.
+    def _publish_ttl_input(self, msg: EyelinkMsg) -> None:
+        """Publish input changes plus a bounded heartbeat during retrieval.
 
-        Continuously polls the tracker for new samples, converts them
-        to ROS messages, adds them to the message queue, and writes
-        them to the rosbag. Runs until stop_sample_retrieval_event is set.
-
-        In simulation mode, generates synthetic data instead.
+        This publisher has no matched-event callback, so dashboard subscribers
+        cannot start EyeLink recording.
         """
+        self._publish_ttl_value(int(msg.input))
+
+    def _publish_ttl_value(self, value: int) -> None:
+        """Publish one raw-equivalent parallel-port value."""
+        now = time.monotonic()
+        rate = max(float(self.param("ttl_status_rate")), 0.1)
+        if (
+            value == self._last_ttl_input
+            and now - self._last_ttl_publish_at < 1.0 / rate
+        ):
+            return
+        self.ttl_input_publisher.publish(UInt16(data=value))
+        self._last_ttl_input = value
+        self._last_ttl_publish_at = now
+
+    def _poll_idle_ttl_input(self) -> None:
+        """Publish the mapped EyeLink button state while retrieval is idle.
+
+        ``flushKeybuttons(0)`` in :meth:`init_tracker` enables current-state
+        updates without queuing key/button events. Polling is suspended for the
+        entire recording/retrieval transition and while retrieval is active.
+        """
+        if self.simulate or self._recording_active.is_set():
+            return
+        if not self._ttl_idle_poll_started:
+            rate = float(self.param("ttl_idle_poll_rate"))
+            self.log(f"EyeLink idle TTL polling active at {rate:g} Hz")
+            self._ttl_idle_poll_started = True
+        if not self._retrieval_lock.acquire(blocking=False):
+            return
+        try:
+            if self._retrieving or self._recording_active.is_set():
+                return
+            button_states = int(self.tracker.getButtonStates())
+        except Exception as exc:
+            now = time.monotonic()
+            if now - self._last_ttl_idle_poll_error_at >= 5.0:
+                self.log(
+                    f"Could not poll idle EyeLink TTL state: {exc}",
+                    severity="WARN",
+                )
+                self._last_ttl_idle_poll_error_at = now
+            return
+        finally:
+            self._retrieval_lock.release()
+
+        button = int(self.param("ttl_idle_button"))
+        asserted = bool(button_states & (1 << (button - 1)))
+        value = int(
+            self.param("ttl_asserted_value" if asserted else "ttl_idle_value")
+        )
+        self._publish_ttl_value(value)
+
+    def sample_retrieval_loop(self) -> None:
+        """Retrieve every buffered tracker sample and publish ordered batches."""
         self.log("Entered sample retrieval loop")
         wait_for_data_timeout_ms = int(
             self.param("wait_for_data_timeout") * 1e3
         )
-        period: float = 1 / self.param("sample_rate")
+        sample_rate = int(self.param("sample_rate"))
+        period = 1 / sample_rate
+        expected_period_ms = max(round(period * 1e3), 1)
         publish_batched: bool = self.param("publish_batched")
-
-        array_msg = EyelinkArrayMsg()
-        array_idx = 0
-        array_len = len(array_msg.samples)
-
-        assert isinstance(array_msg.samples, list)
-        assert array_len > 0
+        batcher = EyelinkSampleBatcher(int(self.param("publish_batch_size")))
+        batch_max_latency = float(self.param("publish_batch_max_latency"))
+        if batch_max_latency <= 0:
+            raise ValueError("publish_batch_max_latency must be positive")
+        stats = EyelinkRetrievalStats()
 
         min_pos = self.preprocess_config["clean"]["min_eye_pos"]
         max_pos = self.preprocess_config["clean"]["max_eye_pos"]
+        last_ros_time_ns: int | None = None
+        last_ros_tracker_time_ms: int | None = None
+        batch_started_monotonic: float | None = None
 
-        # Discard samples buffered before this recording session so leftover
-        # samples from a previous session don't leak into the new collection.
-        # message_queue (the ROS-side bounded queue) is already cleared in
-        # _start_sample_retrieval_loop(); this drops the tracker's internal
-        # hardware buffer. It runs once, here in the loop thread (the only thread
-        # that reads the tracker), after start_retrieval signals recording is
-        # active -- waiting on _recording_active avoids racing startRecording(),
-        # which runs on the calling thread. The stop-event check keeps the wait
-        # from hanging if retrieval is cancelled before recording comes up.
-        # Skipped under simulation (no hardware buffer).
-        # NOTE: the leftover-samples behaviour is timing-dependent; this drop
-        # needs validation against a live Eyelink unit (see PR #26 discussion).
-        if not self.simulate:
-            while not self._recording_active.wait(timeout=period):
-                if self.stop_sample_retrieval_event.is_set():
-                    break
-            if not self.stop_sample_retrieval_event.is_set():
-                self.tracker.resetData()
+        def publish_batch(
+            samples: list[EyelinkMsg], *, partial: bool = False
+        ) -> None:
+            if not samples:
+                return
+            array_msg = EyelinkBatchMsg()
+            array_msg.samples = samples
+            try:
+                self.sample_publisher.publish(array_msg)
+            except (InvalidHandle, RCLError):
+                # ROS may already be invalid during process-level shutdown.
+                return
+            stats.batches += 1
+            stats.published_samples += len(samples)
+            if partial:
+                stats.partial_batches += 1
 
-        while not self.stop_sample_retrieval_event.is_set():
-            # Receive data from the tracker and convert to ROS message if valid
-            start_time = self.ros_time()
-            if self.simulate:
-                msg = self.generate_simulated_msg(min_pos, max_pos)
-            else:
-                try:
-                    self.tracker.waitForData(wait_for_data_timeout_ms, 1, 0)
-                except RuntimeError as e:
-                    # self.log delegates to self.get_logger().warning(), which
-                    # carries a stable caller id, so throttle_duration_sec
-                    # throttles correctly here.
+        def publish_sample(msg: EyelinkMsg) -> None:
+            nonlocal batch_started_monotonic
+            self.message_queue.append(msg)
+            self._publish_ttl_input(msg)
+            if not self.has_subscribers:
+                return
+            if not publish_batched:
+                self.sample_publisher.publish(msg)
+                return
+            if len(batcher) == 0:
+                batch_started_monotonic = time.monotonic()
+            batch = batcher.add(msg)
+            if batch is not None:
+                publish_batch(batch)
+                batch_started_monotonic = None
+
+        def flush_batch_if_due(*, force: bool = False) -> None:
+            nonlocal batch_started_monotonic
+            if batch_started_monotonic is None:
+                return
+            if (
+                not force
+                and time.monotonic() - batch_started_monotonic
+                < batch_max_latency
+            ):
+                return
+            batch = batcher.flush()
+            batch_started_monotonic = None
+            if batch:
+                publish_batch(batch, partial=len(batch) < batcher.batch_size)
+
+        def process_tracker_samples(samples: list[Any]) -> None:
+            nonlocal last_ros_time_ns, last_ros_tracker_time_ms
+            if not samples:
+                return
+
+            # Anchor the newest buffered sample to the current ROS time, then
+            # reconstruct timestamps for older samples from EyeLink's own clock.
+            # This preserves 1 kHz spacing when a scheduling pause creates a
+            # multi-sample backlog.
+            anchor = self.get_clock().now()
+            newest_tracker_time_ms = int(samples[-1].getTime())
+            for sample in samples:
+                tracker_time_ms = int(sample.getTime())
+                missing = stats.observe_sample(
+                    tracker_time_ms, expected_period_ms
+                )
+                if missing:
                     self.log(
-                        f"No data from tracker with error: {e}",
+                        "EyeLink tracker timestamp gap detected: "
+                        f"missing={missing}, "
+                        f"session_missing={stats.estimated_missing_samples}",
+                        severity="WARN",
+                        throttle_duration_sec=5,
+                    )
+
+                age_ms = max(newest_tracker_time_ms - tracker_time_ms, 0)
+                timestamp_ns = anchor.nanoseconds - age_ms * 1_000_000
+                if (
+                    last_ros_time_ns is not None
+                    and timestamp_ns <= last_ros_time_ns
+                ):
+                    tracker_delta_ms = expected_period_ms
+                    if last_ros_tracker_time_ms is not None:
+                        tracker_delta_ms = max(
+                            tracker_time_ms - last_ros_tracker_time_ms,
+                            expected_period_ms,
+                        )
+                    timestamp_ns = (
+                        last_ros_time_ns + tracker_delta_ms * 1_000_000
+                    )
+                timestamp = Time(
+                    nanoseconds=timestamp_ns,
+                    clock_type=anchor.clock_type,
+                )
+                last_ros_time_ns = timestamp_ns
+                last_ros_tracker_time_ms = tracker_time_ms
+
+                try:
+                    msg = self.sample_to_msg(sample, timestamp)
+                except RuntimeError as e:
+                    stats.invalid_sample_items += 1
+                    self.log(
+                        f"Invalid EyeLink sample: {e}",
                         severity="WARN",
                         throttle_duration_sec=1,
                     )
                     continue
-                timestamp = self.get_clock().now()
-                sample: Sample | None = self.tracker.getNewestSample()
-                if sample is None or not isinstance(sample, Sample):  # type: ignore
-                    msg = None
-                else:
-                    self.tracker.resetData()
-                    msg = self.sample_to_msg(sample, timestamp)
+                publish_sample(msg)
 
-            # Add the message to the queue and record it to the bag
-            if msg is not None:
-                self.message_queue.append(msg)
-                if self.has_subscribers:
-                    if publish_batched:
-                        array_msg.samples[array_idx] = msg  # type: ignore
-                        array_idx += 1
-                        if array_idx == array_len:
-                            self.sample_publisher.publish(array_msg)
-                            array_msg = EyelinkArrayMsg()
-                            array_idx = 0
-                    else:
-                        self.sample_publisher.publish(msg)
-                # if hasattr(self, "bag_writer"):
-                #     self.bag_writer.write(
-                #         "/eyelink/sample",
-                #         serialize_message(msg),  # type: ignore
-                #         timestamp.nanoseconds,  # type: ignore
-                #     )
+        def drain_available_samples() -> None:
+            samples, non_samples, invalid_samples = drain_eyelink_buffer(
+                self.tracker
+            )
+            stats.non_sample_items += non_samples
+            stats.invalid_sample_items += invalid_samples
+            process_tracker_samples(samples)
 
-            # Sleep for a short period to avoid busy-waiting (necessary
-            # to force a context switch to other threads)
-            taken = self.ros_time() - start_time
-            if taken < period:
-                if self.simulate:
-                    # time.sleep(period - taken)
-                    self.ros_sleep(period - taken)
+        # The buffer was cleared before startRecording(). Wait until recording
+        # is active so this loop cannot consume or generate pre-session samples.
+        while not self._recording_active.wait(timeout=period):
+            if self.stop_sample_retrieval_event.is_set():
+                break
+
+        def report_source_loss() -> None:
+            self.log(
+                f"[EYELINK_SOURCE] received={stats.samples} "
+                f"missing={stats.estimated_missing_samples} "
+                f"discontinuities={stats.timestamp_discontinuities}"
+            )
+
+        next_source_report = time.monotonic()
+        while not self.stop_sample_retrieval_event.is_set():
+            now = time.monotonic()
+            if now >= next_source_report:
+                report_source_loss()
+                next_source_report = now + 1.0
+            if self.simulate:
+                start_time = self.ros_time()
+                msg = self.generate_simulated_msg(min_pos, max_pos)
+                stats.samples += 1
+                publish_sample(msg)
+                taken = self.ros_time() - start_time
+                if taken < period:
+                    self.stop_sample_retrieval_event.wait(period - taken)
                 else:
-                    # time.sleep(0.95 * (period - taken))
-                    self.ros_sleep(0.95 * (period - taken))
-            else:
+                    self.log(
+                        "Simulated EyeLink retrieval took longer than expected "
+                        f"period: {taken:.4f}s > {period:.4f}s",
+                        severity="WARN",
+                        throttle_duration_sec=1,
+                    )
+                flush_batch_if_due()
+                continue
+
+            try:
+                self.tracker.waitForData(wait_for_data_timeout_ms, 1, 0)
+            except RuntimeError as e:
+                if self.stop_sample_retrieval_event.is_set():
+                    break
                 self.log(
-                    f"Sample retrieval took longer than expected period: {taken:.4f}s > {period:.4f}s",
+                    f"No data from tracker with error: {e}",
                     severity="WARN",
+                    throttle_duration_sec=1,
                 )
-                self.ros_sleep(0)
-        # except (ROSSleepError, NotInitializedException) as e:
-        #     raise e
-        #     if rclpy.ok():  # type: ignore
-        #         raise RuntimeError("ROS2 is still running") from e
+                flush_batch_if_due()
+                continue
+            drain_available_samples()
+            flush_batch_if_due()
+
+        # Capture anything already delivered to the link buffer before the stop
+        # request, then publish the final real-only partial sequence.
+        if not self.simulate:
+            drain_available_samples()
+        flush_batch_if_due(force=True)
+        report_source_loss()
+
+        severity = (
+            "WARN"
+            if stats.estimated_missing_samples
+            or stats.invalid_sample_items
+            or stats.timestamp_discontinuities
+            else "INFO"
+        )
+        self.log(
+            "EyeLink retrieval summary: "
+            f"samples={stats.samples}, published_samples={stats.published_samples}, batches={stats.batches}, "
+            f"partial_batches={stats.partial_batches}, "
+            f"tracker_gap_events={stats.tracker_gap_events}, "
+            f"estimated_missing={stats.estimated_missing_samples}, "
+            f"max_missing={stats.max_missing_samples}, "
+            f"non_sample_items={stats.non_sample_items}, "
+            f"invalid_samples={stats.invalid_sample_items}, "
+            f"timestamp_discontinuities={stats.timestamp_discontinuities}",
+            severity=severity,
+        )
+        self._last_retrieval_stats = stats
 
     ###########################################################################
     # Smooth pursuit
@@ -1150,22 +1778,34 @@ class Eyelink(BaseNode):
     def sample_publisher_matched_callback(self, info: QoSPublisherMatchedInfo):
         """Handle sample publisher subscription changes.
 
-        Automatically starts sample retrieval when subscribers appear
-        and stops when the last subscriber disconnects.
+        Subscribers can start live-only retrieval; subscriber counts do not
+        start or stop a named recording.
 
         Args:
             info: QoS event containing subscriber count.
         """
-        if info.current_count != 0:
-            self.log(f"Sample publisher has {info.current_count} subscribers")
-            with self._subscribers_lock:
-                self._has_subscribers = True
-            self.start_retrieval()
-        else:
-            self.log("Sample publisher has no subscribers")
-            with self._subscribers_lock:
-                self._has_subscribers = False
-            self.stop_retrieval()
+        with self._subscribers_lock:
+            self._has_subscribers = info.current_count != 0
+        with self._retrieval_lock:
+            if (
+                self._active_session_dir is not None
+                or self._last_finalization_error is not None
+            ):
+                return
+            if self.has_subscribers:
+                endpoints = self.get_subscriptions_info_by_topic(
+                    self.sample_publisher.topic_name
+                )
+                # The recorder owns its own start. Do not start standalone
+                # streaming into a bag that is starting up or closing.
+                if endpoints and not any(
+                    "rosbag2_recorder" in endpoint.node_name
+                    or endpoint.node_name == "robot_recording_preflight"
+                    for endpoint in endpoints
+                ):
+                    self.start_retrieval()
+            elif self._retrieving:
+                self.stop_retrieval()
 
     def smooth_pursuit_goal_callback(self, _: Any) -> GoalResponse:
         """Handle incoming smooth pursuit action goals.
@@ -1356,6 +1996,10 @@ class Eyelink(BaseNode):
         from the Eyelink tracker before calling parent destroy.
         """
 
+        # Prevent an idle status callback from racing tracker shutdown.
+        if hasattr(self, "ttl_idle_timer"):
+            self.ttl_idle_timer.cancel()
+
         try:
             self.stop_retrieval(force=True)
         except Exception as e:
@@ -1363,6 +2007,9 @@ class Eyelink(BaseNode):
                 f"Error stopping recording: {type(e).__name__}: {e}",
                 severity="ERROR",
             )
+
+        if self._csv_worker is not None:
+            self._csv_worker.close()
 
         # self.log("Shutting down thread pool")
         # try:

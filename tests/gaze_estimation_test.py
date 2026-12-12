@@ -15,13 +15,11 @@ Test Classes:
 Helper Functions:
     assert_tensors_equal: Compare tensors with tolerance.
     assert_all_tensors_equal: Compare lists of tensors.
-    get_default_model_params: Create default model initialization parameters.
+    projected_pupils: Project synthetic pupils into the shared camera.
 
 Example:
     pytest tests/gaze_estimation_test.py -v
 """
-
-from typing import Any
 
 import pytest
 import torch
@@ -29,7 +27,6 @@ import torch
 from tabletop_py.gaze.models import (
     GazeEstimationModelGeometric,
     LearnableMaskedCorrectionParameter,
-    decompose_tf,
     intersect_ray_sphere,
     nearest_focus,
     nearest_focus_cross,
@@ -310,336 +307,99 @@ class TestIntersectRaySphere:
             )
 
 
-def get_default_model_params(device: str = "cpu") -> dict[str, Any]:
-    """Create default parameters for GazeEstimationModelGeometric initialization.
-
-    Provides a reasonable set of camera and eye parameters for testing.
-    Uses identity transforms and centered intrinsics with small camera
-    offsets to simulate a binocular eye tracking setup.
-
-    Args:
-        device: PyTorch device for tensor allocation (default: "cpu").
-
-    Returns:
-        Dictionary containing:
-            - camera_left_tf: 4x4 transform for left camera
-            - camera_right_tf: 4x4 transform for right camera
-            - camera_left_intrinsic: 3x3 intrinsic matrix
-            - camera_right_intrinsic: 3x3 intrinsic matrix
-            - eye_left_center: 3D position of left eye center
-            - eye_right_center: 3D position of right eye center
-            - eye_radius: Radius of eye sphere (meters)
-    """
-    params = {
-        "camera_left_tf": torch.eye(4, dtype=torch.float32, device=device),
-        "camera_right_tf": torch.eye(4, dtype=torch.float32, device=device),
-        "camera_left_intrinsic": torch.tensor(
-            [[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]],
-            dtype=torch.float32,
-            device=device,
+@pytest.fixture
+def eye_geometry():
+    # Metres, in the frame of one camera observing both eyes.
+    return {
+        "camera_tf": torch.eye(4),
+        "camera_intrinsic": torch.tensor(
+            [[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]]
         ),
-        "camera_right_intrinsic": torch.tensor(
-            [[500.0, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]],
-            dtype=torch.float32,
-            device=device,
-        ),
-        "eye_left_center": torch.tensor(
-            [-0.03, 0.0, 0.025], dtype=torch.float32, device=device
-        ),
-        "eye_right_center": torch.tensor(
-            [0.03, 0.0, 0.025], dtype=torch.float32, device=device
-        ),
-        "eye_radius": 0.012,  # float, LearnableMaskedCorrectionParameter handles conversion
+        "eye_left_center": torch.tensor([-0.030, 0.0, 0.300]),
+        "eye_right_center": torch.tensor([0.030, 0.0, 0.300]),
+        "eye_radius": 0.012,
     }
-    # Apply some default translations to camera TFs
-    params["camera_left_tf"][0, 3] = -0.032  # Camera X position
-    params["camera_right_tf"][0, 3] = 0.032  # Camera X position
-    return params
+
+
+@pytest.fixture
+def model(eye_geometry):
+    result = GazeEstimationModelGeometric(**eye_geometry)
+    # Start at the known calibration, not its random initial perturbation.
+    with torch.no_grad():
+        for parameter in result.parameters():
+            if parameter.requires_grad:
+                parameter.zero_()
+    return result
+
+
+def projected_pupils(geometry, target=None):
+    """Forward-project visible pupil surfaces without using the model under test."""
+    pixels = []
+    for key in ("eye_left_center", "eye_right_center"):
+        center = geometry[key]
+        direction = (
+            torch.tensor([0.0, 0.0, -1.0])
+            if target is None
+            else target - center
+        )
+        pupil = center + geometry["eye_radius"] * direction / direction.norm()
+        pixel = geometry["camera_intrinsic"] @ pupil  # identity camera pose
+        pixels.append(pixel[:2] / pixel[2])
+    return torch.cat(pixels)
 
 
 class TestGazeEstimationModelGeometric:
-    """Integration tests for the full geometric gaze estimation model.
-
-    Tests the GazeEstimationModelGeometric class which combines camera
-    projection, ray-sphere intersection, and binocular convergence to
-    estimate 3D gaze focus points from 2D pupil coordinates.
-    """
-
-    @pytest.fixture
-    def default_params(self) -> dict[str, Any]:
-        """Fixture providing default model parameters."""
-        return get_default_model_params()
-
-    @pytest.fixture
-    def model(
-        self, default_params: dict[str, Any]
-    ) -> GazeEstimationModelGeometric:
-        """Fixture providing an initialized model with default parameters."""
-        return GazeEstimationModelGeometric(**default_params)
-
-    def test_model_initialization(
-        self,
-        model: GazeEstimationModelGeometric,
-        default_params: dict[str, Any],
-    ):
-        """Test that the model initializes correctly and parameters are set up."""
-        assert isinstance(model, GazeEstimationModelGeometric)
-
-        # Check that LearnableMaskedCorrectionParameters are created
-        assert isinstance(
-            model.camera_left_rotation_tf, LearnableMaskedCorrectionParameter
-        )
-        assert isinstance(
-            model.camera_right_rotation_tf, LearnableMaskedCorrectionParameter
-        )
-        assert isinstance(
-            model.camera_left_position, LearnableMaskedCorrectionParameter
-        )
-        assert isinstance(
-            model.camera_right_position, LearnableMaskedCorrectionParameter
-        )
-        assert isinstance(
-            model.camera_left_intrinsic_inv, LearnableMaskedCorrectionParameter
-        )
-        assert isinstance(
-            model.camera_right_intrinsic_inv,
-            LearnableMaskedCorrectionParameter,
-        )
-        assert isinstance(
-            model.eye_left_center, LearnableMaskedCorrectionParameter
-        )
-        assert isinstance(
-            model.eye_right_center, LearnableMaskedCorrectionParameter
-        )
-        assert isinstance(model.eye_radius, LearnableMaskedCorrectionParameter)
-
-        # Check some initial values stored in the _value attribute of LearnableMaskedCorrectionParameter
-        _, expected_left_rot_tf = decompose_tf(
-            default_params["camera_left_tf"]
-        )
-        assert_tensors_equal(
-            model.camera_left_rotation_tf._value, expected_left_rot_tf
-        )
-
-        expected_left_pos = default_params["camera_left_tf"][:3, 3]
-        assert_tensors_equal(
-            model.camera_left_position._value, expected_left_pos
-        )
-
-        expected_left_intrinsic_inv = torch.linalg.inv(
-            default_params["camera_left_intrinsic"]
-        )
-        assert_tensors_equal(
-            model.camera_left_intrinsic_inv._value, expected_left_intrinsic_inv
-        )
-
-        assert_tensors_equal(
-            model.eye_left_center._value, default_params["eye_left_center"]
-        )
-        # eye_radius is converted to a tensor by LearnableMaskedCorrectionParameter
-        assert_tensors_equal(
-            model.eye_radius._value,
-            torch.tensor(default_params["eye_radius"], dtype=torch.float32),
-        )
+    def test_model_initialization(self, model, eye_geometry):
+        for name, expected in {
+            "camera_rotation_tf": torch.eye(4),
+            "camera_position": torch.zeros(3),
+            "camera_intrinsic_inv": torch.linalg.inv(
+                eye_geometry["camera_intrinsic"]
+            ),
+            "eye_left_center": eye_geometry["eye_left_center"],
+            "eye_right_center": eye_geometry["eye_right_center"],
+            "eye_radius": torch.tensor(eye_geometry["eye_radius"]),
+        }.items():
+            parameter = getattr(model, name)
+            assert isinstance(parameter, LearnableMaskedCorrectionParameter)
+            torch.testing.assert_close(parameter(), expected)
 
     def test_forward_pass_basic_shapes_and_1d_input_handling(
-        self, model: GazeEstimationModelGeometric
+        self, model, eye_geometry
     ):
-        """Test forward pass with single 1D pupil inputs and check output shapes."""
-        pupil_left = torch.tensor(
-            [320.0, 240.0], dtype=torch.float32
-        )  # Center of a typical image
-        pupil_right = torch.tensor([320.0, 240.0], dtype=torch.float32)
-
-        focus_point, focus_error = model(
-            torch.cat([pupil_left, pupil_right], dim=0)
+        point, gap = model(
+            projected_pupils(eye_geometry, torch.tensor([0.015, 0.02, 0.1]))
         )
+        assert point.shape == (1, 3) and gap.shape == (1,)
 
-        assert focus_point.shape == (
-            1,
-            3,
-        ), "Focus point shape mismatch for single input."
-        assert focus_error.shape == (1,), (
-            "Focus error shape mismatch for single input."
+    def test_forward_pass_batch_shapes(self, model, eye_geometry):
+        targets = torch.tensor([[0.015, 0.02, 0.10], [-0.01, -0.02, 0.15]])
+        inputs = torch.stack(
+            [projected_pupils(eye_geometry, t) for t in targets]
         )
+        points, gaps = model(inputs)
+        assert points.shape == (2, 3) and gaps.shape == (2,)
+        torch.testing.assert_close(points, targets, atol=0.0005, rtol=0)
 
-    def test_forward_pass_batch_shapes(
-        self, model: GazeEstimationModelGeometric
-    ):
-        """Test forward pass with batched 2D pupil inputs and check output shapes."""
-        pupil_left_batch = torch.tensor(
-            [[320.0, 240.0], [300.0, 220.0]], dtype=torch.float32
-        )
-        pupil_right_batch = torch.tensor(
-            [[325.0, 245.0], [310.0, 230.0]], dtype=torch.float32
-        )
-
-        focus_point, focus_error = model(
-            torch.cat([pupil_left_batch, pupil_right_batch], dim=1)
-        )
-
-        assert focus_point.shape == (
-            2,
-            3,
-        ), "Focus point shape mismatch for batch input."
-        assert focus_error.shape == (2,), (
-            "Focus error shape mismatch for batch input."
-        )
-
-    def test_forward_pass_parallel_gaze_error(
-        self, default_params: dict[str, Any]
-    ):
-        """Test scenario where eye gaze rays are parallel, expecting ValueError from nearest_focus."""
-        params = default_params.copy()
-
-        eye_x_offset = 0.030  # Eyes are 60mm apart
-        eye_z_depth = 0.025  # Eyes are 25mm in front of camera plane (Z=0)
-
-        # Cameras are aligned with eye X positions and point straight (Identity rotation)
-        params["camera_left_tf"] = torch.eye(4, dtype=torch.float32)
-        params["camera_left_tf"][0, 3] = -eye_x_offset
-        params["camera_right_tf"] = torch.eye(4, dtype=torch.float32)
-        params["camera_right_tf"][0, 3] = eye_x_offset
-
-        # Simple intrinsics with known principal points (cx, cy)
-        fx, fy = 500.0, 500.0
-        cx, cy = 160.0, 120.0  # Example principal point
-        common_intrinsic = torch.tensor(
-            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
-            dtype=torch.float32,
-        )
-        params["camera_left_intrinsic"] = common_intrinsic
-        params["camera_right_intrinsic"] = common_intrinsic
-
-        params["eye_left_center"] = torch.tensor(
-            [-eye_x_offset, 0.0, eye_z_depth], dtype=torch.float32
-        )
-        params["eye_right_center"] = torch.tensor(
-            [eye_x_offset, 0.0, eye_z_depth], dtype=torch.float32
-        )
-        # Eye radius remains from default_params
-
-        model = GazeEstimationModelGeometric(**params)
-
-        # Pupil coordinates at the principal points should make cameras look straight along their Z-axes.
-        # Given the setup, this should result in parallel eye gaze vectors.
-        pupil_coords_straight = torch.tensor([cx, cy], dtype=torch.float32)
-
+    def test_forward_pass_parallel_gaze_error(self, model, eye_geometry):
         with pytest.raises(ValueError, match="Parallel lines detected"):
-            model(
-                torch.cat(
-                    [pupil_coords_straight, pupil_coords_straight], dim=0
-                )
-            )
+            model(projected_pupils(eye_geometry))
 
-    def test_forward_pass_converging_gaze(
-        self, default_params: dict[str, Any]
-    ):
-        """Test a scenario where eye gaze rays should converge, expecting a small focus_error."""
-        params = (
-            default_params.copy()
-        )  # Start with general defaults which are slightly asymmetric
+    def test_forward_pass_converging_gaze(self, model, eye_geometry):
+        target = torch.tensor([0.01, 0.02, 0.12])
+        point, gap = model(projected_pupils(eye_geometry, target))
+        torch.testing.assert_close(point[0], target, atol=0.0005, rtol=0)
+        assert gap.item() < 0.001
 
-        # Modify for a clear convergence test, similar to parallel but with one pupil offset
-        eye_x_offset = 0.030
-        eye_z_depth = 0.025
-
-        params["camera_left_tf"] = torch.eye(4, dtype=torch.float32)
-        params["camera_left_tf"][
-            0, 3
-        ] = -eye_x_offset  # Align camera X with eye X
-        params["camera_right_tf"] = torch.eye(4, dtype=torch.float32)
-        params["camera_right_tf"][0, 3] = (
-            eye_x_offset  # Align camera X with eye X
+    def test_backward_pass_and_gradients(self, model, eye_geometry):
+        inputs = projected_pupils(
+            eye_geometry, torch.tensor([0.015, 0.02, 0.10])
         )
-
-        fx, fy = 500.0, 500.0
-        cx, cy = 160.0, 120.0
-        common_intrinsic = torch.tensor(
-            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
-            dtype=torch.float32,
+        inputs[3] += 0.4  # skew rays slightly for a nonzero residual
+        point, gap = model(inputs)
+        (point.mean() + gap.mean()).backward()
+        grads = [p.grad for p in model.parameters() if p.requires_grad]
+        assert grads and all(
+            g is not None and torch.isfinite(g).all() for g in grads
         )
-        params["camera_left_intrinsic"] = common_intrinsic
-        params["camera_right_intrinsic"] = common_intrinsic
-
-        params["eye_left_center"] = torch.tensor(
-            [-eye_x_offset, 0.0, eye_z_depth], dtype=torch.float32
-        )
-        params["eye_right_center"] = torch.tensor(
-            [eye_x_offset, 0.0, eye_z_depth], dtype=torch.float32
-        )
-
-        model = GazeEstimationModelGeometric(**params)
-
-        pupil_left_straight = torch.tensor([cx, cy], dtype=torch.float32)
-        # Offset right pupil's x-coordinate to make it look inwards (towards left)
-        pupil_right_converge = torch.tensor(
-            [cx - 15, cy], dtype=torch.float32
-        )  # 15px offset
-
-        focus_point, focus_error = model(
-            torch.cat([pupil_left_straight, pupil_right_converge], dim=0)
-        )
-
-        assert focus_point.shape == (1, 3)
-        assert focus_error.shape == (1,)
-
-        # For a converging gaze, the error (distance between rays at closest point) should be small.
-        # This is a sanity check; an exact value is hard to precompute without extensive geometry.
-        # A 15px shift on a 500px focal length is an angle of 15/500 = 0.03 rad ~ 1.7 degrees.
-        # This should lead to convergence within a typical viewing distance.
-        print(
-            f"Converging gaze test: focus_point={focus_point.tolist()}, focus_error={focus_error.item()}"
-        )
-        assert focus_error.item() < 0.001, (
-            "Focus error for converging gaze is unexpectedly high."
-        )  # Expect < 1mm error
-
-    def test_backward_pass_and_gradients(
-        self, model: GazeEstimationModelGeometric
-    ):
-        """Test that gradients are computed for learnable parameters' correction terms."""
-        # Use pupil inputs that are likely to generate non-zero gradients
-        pupil_left = torch.tensor(
-            [[320.0 + 5, 240.0 + 5]], dtype=torch.float32
-        )  # Slightly off-center
-        pupil_right = torch.tensor(
-            [[325.0 - 5, 245.0 - 5]], dtype=torch.float32
-        )  # Also slightly off-center
-
-        model.train()  # Ensure model is in training mode (though not strictly necessary for this model)
-
-        # Zero gradients using an optimizer is standard practice
-        # model.parameters() should yield the ._correction tensors from LearnableMaskedCorrectionParameter
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        optimizer.zero_grad()
-
-        focus_point, focus_error = model(
-            torch.cat([pupil_left, pupil_right], dim=1)
-        )
-
-        # Define a simple scalar loss
-        loss = focus_point.mean() + focus_error.mean()
-
-        # Perform backward pass
-        loss.backward()
-
-        found_any_non_zero_grad = False
-        num_learnable_model_params = 0
-
-        for param in model.parameters():
-            if param.requires_grad:
-                num_learnable_model_params += 1
-                assert param.grad is not None, (
-                    f"A model parameter ({param.shape}) that requires grad has a None gradient."
-                )
-                if torch.any(param.grad != 0):
-                    found_any_non_zero_grad = True
-
-        assert num_learnable_model_params > 0, (
-            "No parameters requiring gradients found via model.parameters(). Check LearnableMaskedCorrectionParameter setup."
-        )
-        assert found_any_non_zero_grad, (
-            "All gradients for model parameters requiring grad are zero. "
-            "Check model structure, loss function, input data, or if masks/initialization disable all learning."
-        )
+        assert any(torch.any(g != 0) for g in grads)

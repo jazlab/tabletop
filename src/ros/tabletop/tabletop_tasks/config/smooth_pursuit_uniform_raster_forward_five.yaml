@@ -1,0 +1,19 @@
+# Gentle full raster through the five-inch-closer 20 cm box; ~318 seconds.
+# One moving calibration followed by the original 27 independent 500 ms holds.
+tasks:
+  - class: SmoothPursuitTask
+    kwargs:
+      motion_type: uniform_raster
+      motion_kwargs:
+        center_pose:
+          frame_id: world
+          position: [0.9525, 0.473, 0.53]
+          # Fixed yaw away from the wrist singularity in the 20 cm box.
+          rpy: [1.5707, 1.5707, 0.35]
+      robot_name: right_manipulator
+      num_repetitions: 1
+      object_id: smooth_pursuit_object
+      velocity_scaling_factor: 0.075  # The existing static-transition limits.
+      max_motion_generation_attempts: 5
+      static_hold_seconds: 0.5
+      static_half_span_m: 0.07

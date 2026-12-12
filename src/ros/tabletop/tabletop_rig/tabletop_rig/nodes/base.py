@@ -26,6 +26,7 @@ Example:
 
 import asyncio
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Optional, cast
 
@@ -254,6 +255,10 @@ class AIOActionClient(ActionClient):
     ``AIOExecutor`` / ``SimpleAIOExecutor``.
     """
 
+    def __init__(self, *args, dispatch_guard=nullcontext, **kwargs):
+        self._dispatch_guard = dispatch_guard
+        super().__init__(*args, **kwargs)
+
     def wait_for_server(self, timeout_sec=None):
         """Wait for the action server to become available, raising on timeout.
 
@@ -307,13 +312,26 @@ class AIOActionClient(ActionClient):
             ActionGoalNotAcceptedError: If the action server rejects the
                 goal.
         """
-        goal_handle = await wrap_rclpy_future(
-            super().send_goal_async(
+        with self._dispatch_guard():
+            pending = super().send_goal_async(
                 goal=goal,
                 feedback_callback=feedback_callback,
                 goal_uuid=goal_uuid,
             )
-        )
+        try:
+            goal_handle = await wrap_rclpy_future(pending)
+        except asyncio.CancelledError:
+            # Cancellation may beat the acceptance callback. The request is
+            # already on the wire, but stop_execution has no handle yet.
+            # Keep the ROS acknowledgement alive and cancel on acceptance.
+            def cancel_late_goal(future):
+                if not future.cancelled() and future.exception() is None:
+                    handle = future.result()
+                    if handle.accepted:
+                        handle.cancel_goal_async()
+
+            pending.add_done_callback(cancel_late_goal)
+            raise
         if not goal_handle.accepted:
             raise ActionGoalNotAcceptedError(
                 f"{self._action_name} action goal request not accepted"
@@ -380,6 +398,12 @@ class BaseNode(Node, LoggerMixin):
             def __init__(self):
                 super().__init__("my_node")
     """
+
+    def guard_robot_dispatch(
+        self, *, trajectory_group: str | None = None
+    ) -> AbstractContextManager:
+        """Commander overrides this for robot commands, not emergency stops."""
+        return nullcontext()
 
     default_params: dict[str, Any] = {
         "default_service_wait_timeout": 5.0,
@@ -903,6 +927,7 @@ class BaseNode(Node, LoggerMixin):
         *,
         srv_client: Optional[Client] = None,
         timeout: Optional[float] = None,
+        dispatch_guard: Callable[[], AbstractContextManager] = nullcontext,
     ) -> SrvTypeResponse:
         """Make an asynchronous service call.
 
@@ -955,7 +980,9 @@ class BaseNode(Node, LoggerMixin):
                 )
 
         try:
-            future = wrap_rclpy_future(srv_client.call_async(srv_request))
+            with dispatch_guard():
+                pending = srv_client.call_async(srv_request)
+            future = wrap_rclpy_future(pending)
             async with asyncio.timeout(timeout):
                 response = await future
             self._validate_service_response(response, srv_client)

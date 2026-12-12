@@ -1,15 +1,21 @@
-max_bag_size_gb: 20
-max_cache_size_mb: 1000
+max_bag_size_gb: 100
+max_cache_size_mb: 10000
 topics:
   # Teensy sensor state and logs
   - /teensy/sensor
   - /teensy/log
+
+  # Low-rate task lifecycle events for live and offline session metrics.
+  - /tabletop/task_event
+  - /tabletop/task_detail
 
   # Flic button pressed times
   - /flic/button_pressed_time
 
   # Optitrack markers and rigid bodies, and their republished visualization messages
   - /markers
+  - /optitrack/frame_identity
+  - /tf_static
   - /markers_viz
   - /predicted_markers_viz
   - /rigid_bodies
@@ -20,47 +26,49 @@ topics:
   - /eyelink/sample_array
   - /predicted_markers
 
-  # Flir camera images and metadata
-  # We use the base image topic name as opposed to the one suffixed by the image
-  # transport (i.e. /image_topic vs /image_topic/compressed) since the rosbag
-  # recorded seems to only record the image topics that way.
-  - /cam_sync/left_front_top_cam/image_raw
-  - /cam_sync/left_front_top_cam/camera_info
-  - /cam_sync/left_front_top_cam/meta
+  # One authoritative pixel + native-metadata record per retained exposure.
+  # Exception-only drop records identify skipped callbacks even at bag edges.
+  - /cam_sync/left_front_top_cam/archive_frame
+  - /cam_sync/left_front_top_cam/archive_drop
+  - /cam_sync/left_back_top_cam/archive_frame
+  - /cam_sync/left_back_top_cam/archive_drop
+  - /cam_sync/left_bottom_cam/archive_frame
+  - /cam_sync/left_bottom_cam/archive_drop
+  - /cam_sync/right_front_top_cam/archive_frame
+  - /cam_sync/right_front_top_cam/archive_drop
+  - /cam_sync/right_back_top_cam/archive_frame
+  - /cam_sync/right_back_top_cam/archive_drop
+  - /cam_sync/right_bottom_cam/archive_frame
+  - /cam_sync/right_bottom_cam/archive_drop
 
-  - /cam_sync/left_back_top_cam/image_raw
-  - /cam_sync/left_back_top_cam/camera_info
-  - /cam_sync/left_back_top_cam/meta
-
-  - /cam_sync/left_bottom_cam/image_raw
-  - /cam_sync/left_bottom_cam/camera_info
-  - /cam_sync/left_bottom_cam/meta
-
-  - /cam_sync/right_front_top_cam/image_raw
-  - /cam_sync/right_front_top_cam/camera_info
-  - /cam_sync/right_front_top_cam/meta
-
-  - /cam_sync/right_back_top_cam/image_raw
-  - /cam_sync/right_back_top_cam/camera_info
-  - /cam_sync/right_back_top_cam/meta
-
-  - /cam_sync/right_bottom_cam/image_raw
-  - /cam_sync/right_bottom_cam/camera_info
-  - /cam_sync/right_bottom_cam/meta
+  # CameraInfo is constant calibration data. Recorder preflight stores one
+  # snapshot per camera in flir_preflight.yaml instead of duplicating it at
+  # 120 Hz in the bag.
 
   # Robot joint states (covers both robots)
   - /joint_states
   - /dynamic_joint_states
 
-  # Robot end effector torque
-  - /force_torque_sensor_broadcaster/wrench
-  - /force_torque_sensor_broadcaster/wrench_filtered
+  # Robot 1 sync TTL is observed on digital input 3 (active-low).
+  - /left_io_and_status_controller/io_states
+
+  # Direct Cartesian end-effector poses (also embedded in dynamic_joint_states)
+  - /left_tcp_pose_broadcaster/pose
+  - /right_tcp_pose_broadcaster/pose
+
+  # Direct six-axis end-effector wrenches (also embedded in
+  # dynamic_joint_states). The broadcasters advertise wrench_filtered but do
+  # not currently publish payloads there, so record the active raw streams.
+  - /left_force_torque_sensor_broadcaster/wrench
+  - /right_force_torque_sensor_broadcaster/wrench
 
   # ROS out
   - /rosout
 services:
   - /teensy/ping
   - /teensy/set_arm_lock
+  - /teensy/set_buzzer
   - /teensy/set_smartglass
   - /teensy/set_reward
   - /teensy/set_solenoid
+  - /teensy/set_sync_pulses

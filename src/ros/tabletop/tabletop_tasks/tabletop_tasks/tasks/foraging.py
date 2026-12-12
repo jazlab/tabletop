@@ -29,6 +29,7 @@ Example:
 """
 
 import asyncio
+import math
 from collections.abc import Mapping
 from typing import Any, Literal, Optional
 
@@ -40,6 +41,9 @@ from tabletop_tasks.trial_generators.base import (
     BaseTrialGenerator,
     TrialFeedback,
     TrialSpec,
+)
+from tabletop_tasks.trial_generators.ordered_choice_alternating import (
+    OrderedChoiceAlternating,
 )
 
 
@@ -74,6 +78,8 @@ class ForagingTask(BaseObjectInteractionTask):
         reveal_duration: float,
         response_timeout: float,
         sound_kwargs: Optional[Mapping[str, Any]] = None,
+        *,
+        startup_pickup_stagger_s: float | None = None,
     ):
         """Initialize the foraging task.
 
@@ -89,8 +95,25 @@ class ForagingTask(BaseObjectInteractionTask):
             response_timeout: Maximum wait time for response (seconds).
             sound_kwargs: Optional keyword arguments for play_sound()
                 (default empty dict).
+            startup_pickup_stagger_s: Minimum interval between the initial
+                dispatches to different arms. Defaults to 5 s for ordered
+                foraging and 0 s otherwise. Set to 0 to disable.
         """
         super().__init__("foraging_task", commander, trial_generator)
+        if startup_pickup_stagger_s is None:
+            startup_pickup_stagger_s = (
+                5.0
+                if isinstance(self._trial_generator, OrderedChoiceAlternating)
+                else 0.0
+            )
+        if (
+            not math.isfinite(startup_pickup_stagger_s)
+            or startup_pickup_stagger_s < 0
+        ):
+            raise ValueError(
+                "startup_pickup_stagger_s must be finite and non-negative"
+            )
+        self._startup_pickup_stagger_s = startup_pickup_stagger_s
 
         self.stimulus_duration = stimulus_duration
         self.delay_duration = delay_duration
@@ -104,7 +127,7 @@ class ForagingTask(BaseObjectInteractionTask):
     # Trial Phases
     ############################################################
 
-    async def stimulus(self):
+    async def stimulus(self, trial_spec: TrialSpec):
         """Reveal the stimulus to the subject.
 
         Reveals the smartglass to make the object visible, then waits
@@ -112,7 +135,7 @@ class ForagingTask(BaseObjectInteractionTask):
         phase where the subject views the object.
         """
         self.log("Stimulus phase")
-        await self.commander.reveal_smartglass()
+        await self._command_reveal(trial_spec)
         await asyncio.sleep(self.stimulus_duration)
 
     async def delay(self, occlude: bool):
@@ -161,6 +184,14 @@ class ForagingTask(BaseObjectInteractionTask):
         ):
             # Calculate reaction time from response time
             reaction_time = response_time - start_time
+            feedback = TrialFeedback(
+                reaction_time=reaction_time, timeout=False
+            )
+            self._commit_behavior(
+                feedback,
+                response_time_s=response_time,
+                response_start_time_s=start_time,
+            )
 
             # Reward monkey and play sound
             async with asyncio.TaskGroup() as tg:
@@ -173,13 +204,15 @@ class ForagingTask(BaseObjectInteractionTask):
                 )
                 self.log(f"Reaction time: {reaction_time}")
 
-            return TrialFeedback(reaction_time=reaction_time, timeout=False)
+            return feedback
         else:
             # No response within timeout
             self.log("Response timeout")
-            return TrialFeedback(reaction_time=None, timeout=True)
+            feedback = TrialFeedback(reaction_time=None, timeout=True)
+            self._commit_behavior(feedback, response_start_time_s=start_time)
+            return feedback
 
-    async def reveal(self):
+    async def reveal(self, trial_spec: TrialSpec):
         """Reveal the object after a correct response.
 
         Shows the object again after reward delivery, allowing the
@@ -187,7 +220,7 @@ class ForagingTask(BaseObjectInteractionTask):
         non-timeout trials.
         """
         self.log("Reveal phase")
-        await self.commander.reveal_smartglass()
+        await self._command_reveal(trial_spec, reward=True)
         await asyncio.sleep(self.reveal_duration)
 
     async def run_trial(
@@ -215,12 +248,12 @@ class ForagingTask(BaseObjectInteractionTask):
         self.log(f"Foraging task trial spec: {trial_spec}")
 
         # Execute trial phases in sequence
-        await self.stimulus()
+        await self.stimulus(trial_spec)
         await self.delay(trial_spec.occlude)
         feedback = await self.response(trial_spec.object_id, trial_spec.arm)
 
         # Only reveal on successful (non-timeout) trials
         if not feedback.timeout and self.reveal_duration > 0:
-            await self.reveal()
+            await self.reveal(trial_spec)
 
         return feedback

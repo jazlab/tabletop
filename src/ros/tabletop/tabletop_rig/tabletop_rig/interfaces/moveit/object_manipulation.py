@@ -29,8 +29,10 @@ import functools
 import inspect
 import os
 import pickle
+import threading
 import traceback
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from copy import copy
 from enum import IntEnum
 from glob import glob
@@ -79,8 +81,27 @@ from tabletop_rig.utils.ros import (
     matrix_from_pose_msg,
     pose_stamped_msg,
 )
+from tabletop_rig.watchdog_trial import watchdog_replan_start
 
 _PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
+ResetApproach = Callable[
+    [str, PlanGoalT], Awaitable[list[TrajectoryCacheKwargs] | None]
+]
+ResetSequence = Callable[[str, bool], Awaitable[None]]
+
+
+def contained_storage_motion(coro_fn):
+    """Mark only the mount fetch/return implementation, including nested uses."""
+
+    @functools.wraps(coro_fn)
+    async def wrapper(self, *args, **kwargs):
+        scope = getattr(self, "_watchdog_storage_scope", None)
+        if scope is None:
+            return await coro_fn(self, *args, **kwargs)
+        async with scope(self.group_name):
+            return await coro_fn(self, *args, **kwargs)
+
+    return wrapper
 
 
 class ManipulationState(IntEnum):
@@ -332,6 +353,10 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         _reset_configs: Cached ObjectResetConfig per grid object.
         _saved_return_states: Cached states for returning to fetch pose.
         _last_pre_reset_state: State before reset sequence (for recovery).
+        _presentation_region_active: Thread-safe safety scope covering motion
+            into, within, and out of the presentation region.
+        _presentation_region_acquired: Whether this interface owns the MoveIt
+            exclusive-region collision lease.
         _persistent_state_path: Absolute path for persisting state on exit.
     """
 
@@ -342,6 +367,10 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
     _reset_configs: dict[str, ObjectResetConfig]
     _saved_return_states: dict[str, tuple[ManipulationState, RobotState]]
     _last_pre_reset_state: RobotState | None
+    _preflight_pre_fetch_branches: dict[str, dict[str, float]]
+    _initial_pre_fetch_pending: bool
+    _presentation_region_active: threading.Event
+    _presentation_region_acquired: bool
     _persistent_state_path: str
 
     def __init__(
@@ -353,6 +382,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         safe_to_execute_condition: Callable[[], bool],
         simulate: bool,
         parameter_fallback_prefix: Optional[str] = None,
+        execution_shutdown_requested: threading.Event | None = None,
+        watchdog_storage_scope: Callable[[str], AbstractAsyncContextManager]
+        | None = None,
     ):
         """Initializes the ObjectInterface"""
         super().__init__(
@@ -361,9 +393,11 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             moveit_interface=moveit_interface,
             safe_to_execute_condition=safe_to_execute_condition,
             parameter_fallback_prefix=parameter_fallback_prefix,
+            execution_shutdown_requested=execution_shutdown_requested,
         )
 
         self._simulate = simulate
+        self._watchdog_storage_scope = watchdog_storage_scope
 
         self._init_reachable_indices()
 
@@ -375,6 +409,13 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
 
         self._saved_return_states = {}
         self._last_pre_reset_state = None
+        self._preflight_pre_fetch_branches = {}
+        # Limit only the first executed PRE_FETCH transition after this
+        # interface starts. Later IDLE -> PRE_FETCH moves are normal task
+        # transitions and must retain their full-speed timing.
+        self._initial_pre_fetch_pending = True
+        self._presentation_region_active = threading.Event()
+        self._presentation_region_acquired = False
 
         path: str = self.param("persistent_state_path")
         path = os.path.expandvars(os.path.expanduser(path))
@@ -504,12 +545,13 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         assert isinstance(object_id, str)
         assert object_id in self._moveit.collision_object_ids
 
-        self._moveit.move_collision_object(
-            object_id, self._moveit.get_link_pose_stamped(self.attach_link)
-        )
-        self._moveit.attach_collision_object(
-            object_id, self.attach_link, touch_links=self.touch_links
-        )
+        with self._moveit.planning_scene_write():
+            self._moveit.move_collision_object(
+                object_id, self._moveit.get_link_pose_stamped(self.attach_link)
+            )
+            self._moveit.attach_collision_object(
+                object_id, self.attach_link, touch_links=self.touch_links
+            )
 
         return object_id
 
@@ -535,6 +577,17 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
     ###########################################################################
     ########## Parameter Convenience Properties and Methods ###################
     ###########################################################################
+    @property
+    def presentation_region_active(self) -> bool:
+        """Whether motion must obey the presentation-region safety gate.
+
+        This scope starts before planning/executing the move into the region
+        and ends only after the arm has successfully moved out. A
+        ``threading.Event`` backs the property because the Teensy callback can
+        inspect it from a ROS executor thread while the asyncio manipulation
+        coroutine changes it.
+        """
+        return self._presentation_region_active.is_set()
 
     @property
     def mount_collision_ids(self) -> list[str]:
@@ -708,6 +761,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         self,
         state: ManipulationState,
         object_id: Optional[str],
+        *,
+        use_object_override: bool = True,
     ) -> PlanGoalT:
         """Get the planning goal for the given manipulation state.
 
@@ -738,12 +793,37 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             assert state == saved_state
             return goal
 
+        if (
+            state == ManipulationState.PRE_FETCH
+            and use_object_override
+            and object_id in self._preflight_pre_fetch_branches
+        ):
+            robot_state = self._moveit.get_current_state()
+            robot_state.joint_positions = self._preflight_pre_fetch_branches[
+                object_id
+            ]
+            robot_state.update()
+            return robot_state
+
         goal_name = _STATE_GOAL_NAME_MAP[state]
         param_name = f"manipulation_state_goals.object_overrides.{object_id}.{goal_name}"
         goal_config: dict[str, Any]
-        if object_id is not None:
+        if object_id is not None and use_object_override:
             try:
                 goal_config = self.param(param_name)
+
+                # POST_RETURN reuses the "pre_fetch" goal name. A
+                # joint_positions PRE_FETCH override is useful for choosing
+                # a specific IK branch during fetch, but RobotState goals are
+                # not valid for POST_RETURN. In that case, fall back to the
+                # normal global Cartesian pre_fetch goal for the return path.
+                if (
+                    state == ManipulationState.POST_RETURN
+                    and goal_config["type"] == "joint_positions"
+                ):
+                    param_name = f"manipulation_state_goals.{goal_name}"
+                    goal_config = self.param(param_name)
+
             except ParameterNotDeclaredException:
                 param_name = f"manipulation_state_goals.{goal_name}"
                 goal_config = self.param(param_name)
@@ -783,6 +863,64 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     f"Unknown manipulation_state_goal type for parameter "
                     f"{param_name}: {goal_type}"
                 )
+
+    def _set_preflight_pre_fetch_branches(
+        self, branches: dict[str, dict[str, float]]
+    ) -> None:
+        """Install fingerprint-validated PRE_FETCH branches for task use."""
+        joint_names = set(self._moveit.get_joint_names(self.group_name))
+        normalized: dict[str, dict[str, float]] = {}
+        for object_id, positions in branches.items():
+            if object_id not in self.reachable_object_ids:
+                raise ValueError(
+                    f"Preflight branch {object_id} is not reachable by "
+                    f"{self.group_name}"
+                )
+            if set(positions) != joint_names:
+                raise ValueError(
+                    f"Preflight branch {object_id} has incorrect joints"
+                )
+            normalized[object_id] = {
+                name: float(value) for name, value in positions.items()
+            }
+        self._preflight_pre_fetch_branches = normalized
+
+    def _transition_collisions_to_allow(
+        self, object_id: str, next_state: ManipulationState
+    ) -> list[tuple[str, str]]:
+        """Return the temporary ACM entries used for a mount transition.
+
+        Keeping this calculation separate lets planning-only checks use the
+        exact same contact allowances as the executing state machine.
+        """
+        collisions_to_allow: list[tuple[str, str]] = []
+
+        if next_state in (
+            ManipulationState.PRE_ATTACH,
+            ManipulationState.ATTACH,
+            ManipulationState.POST_ATTACH,
+            ManipulationState.DETACH,
+            ManipulationState.POST_DETACH,
+            ManipulationState.POST_RETURN,
+        ):
+            collisions_to_allow.extend(self.allowed_mount_collisions)
+
+        match next_state:
+            case (
+                ManipulationState.PRE_ATTACH
+                | ManipulationState.ATTACH
+                | ManipulationState.POST_DETACH
+                | ManipulationState.POST_RETURN
+            ):
+                collisions_to_allow.extend(
+                    [(object_id, x) for x in self.touch_links]
+                )
+            case ManipulationState.POST_ATTACH | ManipulationState.DETACH:
+                collisions_to_allow.extend(
+                    [(object_id, x) for x in self.mount_collision_ids]
+                )
+
+        return collisions_to_allow
 
     async def _fetch_or_return_transition(
         self, object_id: str, next_state: ManipulationState
@@ -839,8 +977,69 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         ):
             return None
 
+        departure_override: dict[str, Any] | None = None
+        if (
+            self._manipulation_state == ManipulationState.POST_FETCH
+            and next_state == ManipulationState.FETCHED
+        ):
+            departure_override = self._get_fetch_departure_override(object_id)
+            if departure_override is not None:
+                await self._move_to_fetch_departure_waypoint(
+                    object_id, departure_override
+                )
+
         goal = self._get_state_goal(next_state, object_id)
         request = PlanRequest(goal=goal)
+        if (
+            self._manipulation_state == ManipulationState.IDLE
+            and next_state == ManipulationState.PRE_FETCH
+        ):
+            pre_fetch_override = self._get_pre_fetch_from_idle_override(
+                object_id
+            )
+            if pre_fetch_override is not None:
+                request.velocity_scaling_factor = float(
+                    pre_fetch_override["velocity_scaling_factor"]
+                )
+                request.acceleration_scaling_factor = float(
+                    pre_fetch_override["acceleration_scaling_factor"]
+                )
+                self.log(
+                    "Applying IDLE -> PRE_FETCH scaling for "
+                    f"{object_id} (velocity "
+                    f"{request.velocity_scaling_factor}, acceleration "
+                    f"{request.acceleration_scaling_factor})",
+                    severity="WARN",
+                )
+        initial_pre_fetch = (
+            next_state == ManipulationState.PRE_FETCH
+            and getattr(self, "_initial_pre_fetch_pending", False)
+        )
+        if initial_pre_fetch:
+            startup_scaling = self.param("startup_pre_fetch_scaling")
+            request.velocity_scaling_factor = min(
+                request.velocity_scaling_factor,
+                float(startup_scaling["velocity_scaling_factor"]),
+            )
+            request.acceleration_scaling_factor = min(
+                request.acceleration_scaling_factor,
+                float(startup_scaling["acceleration_scaling_factor"]),
+            )
+            self.log(
+                "Applying first PRE_FETCH motion scaling "
+                f"(velocity {request.velocity_scaling_factor}, "
+                f"acceleration {request.acceleration_scaling_factor})",
+                severity="WARN",
+            )
+        if next_state == ManipulationState.FETCHED:
+            request.max_attempts = self.param("planning.fetched_max_attempts")
+            if departure_override is not None:
+                request.velocity_scaling_factor = float(
+                    departure_override["velocity_scaling_factor"]
+                )
+                request.acceleration_scaling_factor = float(
+                    departure_override["acceleration_scaling_factor"]
+                )
 
         if next_state in (
             ManipulationState.PRE_ATTACH,
@@ -870,33 +1069,10 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 "detach_velocity_scaling_factor"
             )
 
-        collisions_to_allow: list[tuple[str, str]] = []
+        collisions_to_allow = self._transition_collisions_to_allow(
+            object_id, next_state
+        )
         modified_collisions: list[tuple[str, str]] = []
-
-        if next_state in (
-            ManipulationState.PRE_ATTACH,
-            ManipulationState.ATTACH,
-            ManipulationState.POST_ATTACH,
-            ManipulationState.DETACH,
-            ManipulationState.POST_DETACH,
-            ManipulationState.POST_RETURN,
-        ):
-            collisions_to_allow.extend(self.allowed_mount_collisions)
-
-        match next_state:
-            case (
-                ManipulationState.PRE_ATTACH
-                | ManipulationState.ATTACH
-                | ManipulationState.POST_DETACH
-                | ManipulationState.POST_RETURN
-            ):
-                collisions_to_allow.extend(
-                    [(object_id, x) for x in self.touch_links]
-                )
-            case ManipulationState.POST_ATTACH | ManipulationState.DETACH:
-                collisions_to_allow.extend(
-                    [(object_id, x) for x in self.mount_collision_ids]
-                )
 
         if len(collisions_to_allow) > 0:
             modified_collisions = self._moveit.allow_collision(
@@ -906,6 +1082,11 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             cache_kwargs = await self.plan_and_execute(
                 request, cache_trajectories=False
             )
+            if initial_pre_fetch:
+                # Consume the launch-only limit only after execution succeeds.
+                # Planning or execution failures therefore cannot accidentally
+                # make a subsequent launch retry run at full acceleration.
+                self._initial_pre_fetch_pending = False
         finally:
             if len(modified_collisions) > 0:
                 self._moveit.disallow_collision(*zip(*modified_collisions))
@@ -925,27 +1106,244 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 if object_id in self._saved_return_states:
                     del self._saved_return_states[object_id]
             case ManipulationState.ATTACH:
-                self._moveit.move_collision_object(
-                    object_id,
-                    self._moveit.get_link_pose_stamped(self.attach_link),
-                )
-                self._moveit.attach_collision_object(
-                    object_id,
-                    self.attach_link,
-                    touch_links=self.touch_links,
-                )
+                with self._moveit.planning_scene_write():
+                    self._moveit.move_collision_object(
+                        object_id,
+                        self._moveit.get_link_pose_stamped(self.attach_link),
+                    )
+                    self._moveit.attach_collision_object(
+                        object_id,
+                        self.attach_link,
+                        touch_links=self.touch_links,
+                    )
             case ManipulationState.DETACH:
-                self._moveit.detach_collision_object(object_id)
-                self._moveit.move_collision_object(
-                    object_id,
-                    self._moveit.grid_objects_by_id[object_id].pose_stamped,
-                )
+                with self._moveit.planning_scene_write():
+                    self._moveit.detach_collision_object(object_id)
+                    self._moveit.move_collision_object(
+                        object_id,
+                        self._moveit.grid_objects_by_id[
+                            object_id
+                        ].pose_stamped,
+                    )
 
         if not request.use_cache:
             return None
         else:
             return cache_kwargs
 
+    def _get_pre_fetch_from_idle_override(
+        self, object_id: str
+    ) -> dict[str, Any] | None:
+        """Return validated scaling for one IDLE -> PRE_FETCH transition."""
+        try:
+            overrides = self.param("pre_fetch_from_idle_overrides")
+        except ParameterNotDeclaredException:
+            # Most arms have no scoped override at all. Keeping the parameter
+            # absent avoids ROS 2's unsupported empty-map parameter encoding.
+            return None
+        if overrides is None:
+            return None
+        if not isinstance(overrides, dict):
+            raise ValueError("pre_fetch_from_idle_overrides must be a mapping")
+
+        config = overrides.get(object_id)
+        if config is None:
+            return None
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"pre_fetch_from_idle_overrides.{object_id} must be a mapping"
+            )
+        required_keys = {
+            "velocity_scaling_factor",
+            "acceleration_scaling_factor",
+        }
+        missing_keys = sorted(required_keys - config.keys())
+        if missing_keys:
+            raise ValueError(
+                f"pre_fetch_from_idle_overrides.{object_id} is missing: "
+                f"{', '.join(missing_keys)}"
+            )
+        return config
+
+    def _get_present_override(self, object_id: str) -> dict[str, Any] | None:
+        """Return validated scaling for one object's presentation entry."""
+        try:
+            overrides = self.param("present_overrides")
+        except ParameterNotDeclaredException:
+            # Keep this parameter arm-local: most arms have no presentation
+            # override, and ROS 2 cannot represent an empty mapping cleanly.
+            return None
+        if overrides is None:
+            return None
+        if not isinstance(overrides, dict):
+            raise ValueError("present_overrides must be a mapping")
+
+        config = overrides.get(object_id)
+        if config is None:
+            return None
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"present_overrides.{object_id} must be a mapping"
+            )
+        required_keys = {
+            "velocity_scaling_factor",
+            "acceleration_scaling_factor",
+        }
+        missing_keys = sorted(required_keys - config.keys())
+        if missing_keys:
+            raise ValueError(
+                f"present_overrides.{object_id} is missing: "
+                f"{', '.join(missing_keys)}"
+            )
+        return config
+
+    def _get_unpresent_override(self, object_id: str) -> dict[str, Any] | None:
+        """Return validated scaling for one object's presentation exit."""
+        try:
+            overrides = self.param("unpresent_overrides")
+        except ParameterNotDeclaredException:
+            # Keep this parameter arm-local for the same reason as the
+            # presentation-entry override above.
+            return None
+        if overrides is None:
+            return None
+        if not isinstance(overrides, dict):
+            raise ValueError("unpresent_overrides must be a mapping")
+
+        config = overrides.get(object_id)
+        if config is None:
+            return None
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"unpresent_overrides.{object_id} must be a mapping"
+            )
+        required_keys = {
+            "velocity_scaling_factor",
+            "acceleration_scaling_factor",
+        }
+        missing_keys = sorted(required_keys - config.keys())
+        if missing_keys:
+            raise ValueError(
+                f"unpresent_overrides.{object_id} is missing: "
+                f"{', '.join(missing_keys)}"
+            )
+        return config
+
+    def _get_fetch_departure_override(
+        self, object_id: str
+    ) -> dict[str, Any] | None:
+        """Return the validated departure override for one object, if any."""
+        departure_overrides = self.param("fetch_departure_overrides")
+        if departure_overrides is None:
+            return None
+        if not isinstance(departure_overrides, dict):
+            raise ValueError("fetch_departure_overrides must be a mapping")
+
+        config = departure_overrides.get(object_id)
+        if config is None:
+            return None
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"fetch_departure_overrides.{object_id} must be a mapping"
+            )
+        required_keys = {
+            "clearance_offset",
+            "velocity_scaling_factor",
+            "acceleration_scaling_factor",
+        }
+        missing_keys = sorted(required_keys - config.keys())
+        if missing_keys:
+            raise ValueError(
+                f"fetch_departure_overrides.{object_id} is missing: "
+                f"{', '.join(missing_keys)}"
+            )
+        return config
+
+    async def _move_to_fetch_departure_waypoint(
+        self,
+        object_id: str,
+        config: dict[str, Any],
+    ) -> None:
+        """Apply a configured clearance waypoint for one mount departure.
+
+        The waypoint is deliberately Cartesian and uncached so the attached
+        object moves farther away from its mount before the joint-space move
+        to FETCHED. Scaling is local to this object's POST_FETCH departure.
+        """
+        offset = [float(x) for x in config["clearance_offset"]]
+        if len(offset) != 3:
+            raise ValueError(
+                "fetch_departure_overrides."
+                f"{object_id}.clearance_offset must have 3 values"
+            )
+
+        velocity_scaling_factor = float(config["velocity_scaling_factor"])
+        acceleration_scaling_factor = float(
+            config["acceleration_scaling_factor"]
+        )
+        self.log(
+            f"Using configured fetch-departure clearance {offset} for "
+            f"{object_id} (velocity scaling {velocity_scaling_factor}, "
+            f"acceleration scaling {acceleration_scaling_factor})",
+            severity="WARN",
+        )
+        await self.plan_and_execute(
+            PlanRequest(
+                goal=self._grid_object_pose_stamped_with_offset(
+                    object_id, offset
+                ),
+                planning_pipeline="linear",
+                use_cache=False,
+                velocity_scaling_factor=velocity_scaling_factor,
+                acceleration_scaling_factor=acceleration_scaling_factor,
+            ),
+            cache_trajectories=False,
+        )
+
+    async def _move_to_fetch_recovery_waypoint(
+        self,
+        object_id: str,
+        failed_state: ManipulationState,
+    ) -> None:
+        """Move through a safe waypoint before one stage-level fetch retry.
+
+        Normal cache/direct motion remains unchanged. This path runs only after
+        all ordinary planning attempts for PRE_FETCH or FETCHED are exhausted.
+        """
+        config: dict[str, Any] = self.param("fetch_recovery")
+        max_attempts = int(config["max_attempts"])
+        if max_attempts < 1:
+            raise ValueError("fetch_recovery.max_attempts must be at least 1")
+
+        if failed_state == ManipulationState.PRE_FETCH:
+            goal: PlanGoalT = str(config["pre_fetch_transit_goal"])
+            description = f"transit goal {goal!r}"
+        elif failed_state == ManipulationState.FETCHED:
+            offset = [float(x) for x in config["fetched_clearance_offset"]]
+            if len(offset) != 3:
+                raise ValueError(
+                    "fetch_recovery.fetched_clearance_offset must have 3 values"
+                )
+            goal = self._grid_object_pose_stamped_with_offset(
+                object_id, offset
+            )
+            description = f"object-relative clearance offset {offset}"
+        else:
+            raise ValueError(
+                f"Unsupported fetch recovery state: {failed_state.name}"
+            )
+
+        self.log(
+            f"Planning to {description} before one retry of "
+            f"{failed_state.name} for {object_id}",
+            severity="WARN",
+        )
+        await self.plan_and_execute(
+            PlanRequest(goal=goal, max_attempts=max_attempts),
+            cache_trajectories=True,
+        )
+
+    @contained_storage_motion
     async def _fetch_object_impl(
         self,
         object_id: str,
@@ -1011,24 +1409,38 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     object_id, next_state
                 )
             except PlanningError:
-                if next_state != ManipulationState.POST_FETCH:
-                    raise
-
-                # If post-fetch fails, try moving to fetched
-                self.log(
-                    "Failed to plan to POST_FETCH, skipping to FETCHED",
-                    severity="WARN",
-                )
-                next_state = ManipulationState.FETCHED
-                try:
+                recovery_enabled = bool(self.param("fetch_recovery.enable"))
+                if recovery_enabled and next_state in (
+                    ManipulationState.PRE_FETCH,
+                    ManipulationState.FETCHED,
+                ):
+                    await self._move_to_fetch_recovery_waypoint(
+                        object_id, next_state
+                    )
+                    # The retry is deliberately outside another catch block:
+                    # each fetch attempt receives exactly one staged recovery.
                     kwargs = await self._fetch_or_return_transition(
                         object_id, next_state
                     )
-                except (ExecutionInterruptedError, ExecutionStoppedError):
-                    # If execution is interrupted here, we set the manipulation
-                    # state to POST_FETCH so that we don't get stuck trying to
-                    # return the object
-                    self._manipulation_state = ManipulationState.POST_FETCH
+                elif next_state == ManipulationState.POST_FETCH:
+                    # If post-fetch fails, try moving directly to fetched.
+                    self.log(
+                        "Failed to plan to POST_FETCH, skipping to FETCHED",
+                        severity="WARN",
+                    )
+                    next_state = ManipulationState.FETCHED
+                    try:
+                        kwargs = await self._fetch_or_return_transition(
+                            object_id, next_state
+                        )
+                    except (
+                        ExecutionInterruptedError,
+                        ExecutionStoppedError,
+                    ):
+                        # Preserve a returnable state if execution is stopped.
+                        self._manipulation_state = ManipulationState.POST_FETCH
+                        raise
+                else:
                     raise
 
             self._manipulation_state = next_state
@@ -1047,6 +1459,13 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             self.cache_trajectories(cache_kwargs)
 
     def _acquire_presentation_region(self, object_id) -> None:
+        # A laser interruption retains the lease so the retry remains gated
+        # and the other arm cannot enter an area that this arm may physically
+        # occupy. Re-acquisition by that retry is intentionally idempotent.
+        if self._presentation_region_acquired:
+            assert self.presentation_region_active
+            return
+
         region_id: str = self.param("presentation_region.region_id")
         robot_collision_ids: list[str] = self.param(
             "presentation_region.robot_collision_ids"
@@ -1061,15 +1480,60 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             robot_collision_ids=robot_collision_ids,
             region_collision_ids=region_collision_ids,
         )
+        self._presentation_region_acquired = True
+        self._presentation_region_active.set()
 
     def _release_presentation_region(self) -> None:
-        region_id: str = self.param("presentation_region.region_id")
-        self._moveit.release_exclusive_region(
-            region_id, group_name=self.group_name
-        )
+        if self._presentation_region_acquired:
+            region_id: str = self.param("presentation_region.region_id")
+            self._moveit.release_exclusive_region(
+                region_id, group_name=self.group_name
+            )
+            self._presentation_region_acquired = False
+        self._presentation_region_active.clear()
+
+    async def _leave_presentation_region_impl(
+        self, object_id: str, *, cache_trajectories: bool, fresh_plan=False
+    ) -> None:
+        """Move to the fetched-side pose and end the presentation safety scope."""
+        goal = self._get_state_goal(ManipulationState.NEEDS_RESET, object_id)
+        unpresent_override = self._get_unpresent_override(object_id)
+        if unpresent_override is None:
+            await self.plan_and_execute(
+                goal=goal,
+                cache_trajectories=cache_trajectories,
+                **({"use_cache": False} if fresh_plan else {}),
+            )
+        else:
+            velocity_scaling_factor = float(
+                unpresent_override["velocity_scaling_factor"]
+            )
+            acceleration_scaling_factor = float(
+                unpresent_override["acceleration_scaling_factor"]
+            )
+            self.log(
+                "Applying PRESENTED -> NEEDS_RESET scaling for "
+                f"{object_id} (velocity {velocity_scaling_factor}, "
+                f"acceleration {acceleration_scaling_factor})",
+                severity="WARN",
+            )
+            await self.plan_and_execute(
+                PlanRequest(
+                    goal=goal,
+                    use_cache=not fresh_plan,
+                    velocity_scaling_factor=velocity_scaling_factor,
+                    acceleration_scaling_factor=(acceleration_scaling_factor),
+                ),
+                cache_trajectories=cache_trajectories,
+            )
+
+        # Clear the safety scope only after the exit motion and collision-lease
+        # release both succeed. Any failure remains fail-safe for a retry.
+        self._release_presentation_region()
+        self._manipulation_state = ManipulationState.NEEDS_RESET
 
     async def _present_object_impl(
-        self, object_id: str, *, cache_trajectories=True
+        self, object_id: str, *, cache_trajectories=True, fresh_plan=False
     ):
         self.log(f"Presenting object {object_id}")
 
@@ -1092,16 +1556,45 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         self._acquire_presentation_region(object_id)
         try:
             goal = self._get_state_goal(next_state, object_id)
-            await self.plan_and_execute(
-                goal=goal,
-                cache_trajectories=cache_trajectories,
-            )
-        except BaseException:
-            # State stays at FETCHED/RESETTED on failure, so the reset
-            # path won't take the PRESENTED -> unpresent branch and won't
-            # release the region for us. Release here to avoid stranding
-            # the lock; recovery of the robot's pose is the reset path's
-            # responsibility.
+            present_override = self._get_present_override(object_id)
+            if present_override is None:
+                await self.plan_and_execute(
+                    goal=goal,
+                    cache_trajectories=cache_trajectories,
+                    **({"use_cache": False} if fresh_plan else {}),
+                )
+            else:
+                velocity_scaling_factor = float(
+                    present_override["velocity_scaling_factor"]
+                )
+                acceleration_scaling_factor = float(
+                    present_override["acceleration_scaling_factor"]
+                )
+                self.log(
+                    "Applying FETCHED/RESETTED -> PRESENTED scaling for "
+                    f"{object_id} (velocity {velocity_scaling_factor}, "
+                    f"acceleration {acceleration_scaling_factor})",
+                    severity="WARN",
+                )
+                await self.plan_and_execute(
+                    PlanRequest(
+                        goal=goal,
+                        use_cache=not fresh_plan,
+                        velocity_scaling_factor=velocity_scaling_factor,
+                        acceleration_scaling_factor=(
+                            acceleration_scaling_factor
+                        ),
+                    ),
+                    cache_trajectories=cache_trajectories,
+                )
+        except PlanningError:
+            if fresh_plan:
+                # An interrupted approach may still occupy the region.
+                raise
+            # Planning failures happen before execution, so the arm is still
+            # at its fetched-side pose and the region can be released. Keep
+            # the lease for every execution error: motion may have begun, and
+            # NotSafeToExecuteError must remain gated while the caller waits.
             try:
                 self._release_presentation_region()
             except Exception as e:
@@ -1111,11 +1604,16 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     severity="ERROR",
                 )
             raise
+        except BaseException:
+            # Motion might have started. This includes execution errors,
+            # cancellation, and unexpected motion-layer failures, so retain
+            # both the collision lease and safety scope for recovery/cleanup.
+            raise
 
         self._manipulation_state = next_state
 
     async def _unpresent_object_impl(
-        self, object_id: str, *, cache_trajectories=True
+        self, object_id: str, *, cache_trajectories=True, fresh_plan=False
     ):
         self.log(f"Unpresenting object {object_id}")
 
@@ -1123,7 +1621,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
 
         match self._manipulation_state:
             case ManipulationState.PRESENTED:
-                next_state = ManipulationState.NEEDS_RESET
+                pass
             case unexpected if isinstance(unexpected, ManipulationState):
                 raise StateTransitionError(
                     f"Cannot unpresent object from current state: {unexpected.name}",
@@ -1134,24 +1632,40 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     f"Unexpected state type ({type(unexpected).__name__}) with value: {unexpected}"
                 )
 
-        goal = self._get_state_goal(next_state, object_id)
-        await self.plan_and_execute(
-            goal=goal,
+        await self._leave_presentation_region_impl(
+            object_id,
             cache_trajectories=cache_trajectories,
+            **({"fresh_plan": True} if fresh_plan else {}),
         )
 
-        # Release only after the move succeeds. If the move failed, state
-        # stays at PRESENTED and reset_manipulation will re-call this
-        # method, which will eventually release on success.
-        self._release_presentation_region()
-
-        self._manipulation_state = next_state
+    async def _plan_reset_approach(
+        self, object_id: str, goal: PlanGoalT, *, fresh_plan: bool
+    ) -> list[TrajectoryCacheKwargs] | None:
+        if fresh_plan:
+            self._validate_target_object(object_id, expect_grid_object=True)
+            if (
+                self._manipulation_state != ManipulationState.NEEDS_RESET
+                or self._last_pre_reset_state is not None
+                or self._current_manipulation_id != object_id
+                or self._get_attached_object_id() != object_id
+            ):
+                raise ObjectManipulationError(
+                    f"Cannot verify reset approach checkpoint for {object_id}",
+                    group_name=self.group_name,
+                )
+        return await self.plan_and_execute(
+            goal=goal,
+            cache_trajectories=False,
+            **({"use_cache": False} if fresh_plan else {}),
+        )
 
     async def _reset_object_impl(
         self,
         object_id: str,
         *,
         cache_trajectories: bool = True,
+        fresh_plan: bool = False,
+        reset_approach: ResetApproach | None = None,
     ):
         self.log(f"Resetting object {object_id}")
 
@@ -1197,11 +1711,21 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         # unless the previous reset attempt was interrupted and collisions
         # were allowed during the resetting
         pre_reset_complete = False
-        if not reset_interrupted or len(collisions_to_allow) == 0:
-            kwargs = await self.plan_and_execute(
-                goal=config.start_goal,
-                cache_trajectories=False,
-            )
+        if not reset_interrupted or (
+            not collisions_to_allow and not fresh_plan
+        ):
+            if (
+                reset_approach is not None
+                and not reset_interrupted
+                and not fresh_plan
+            ):
+                kwargs = await reset_approach(object_id, config.start_goal)
+            else:
+                kwargs = await self.plan_and_execute(
+                    goal=config.start_goal,
+                    cache_trajectories=False,
+                    **({"use_cache": False} if fresh_plan else {}),
+                )
             if cache_trajectories and kwargs is not None:
                 cache_kwargs.extend(kwargs)
 
@@ -1221,16 +1745,27 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 assert self._last_pre_reset_state is not None
                 await self.plan_and_execute(
                     goal=self._last_pre_reset_state,
-                    planning_pipeline="linear",
                     use_cache=False,
                     cache_trajectories=False,
+                    **(
+                        {"planning_pipeline": "linear"}
+                        if collisions_to_allow
+                        else {}
+                    ),
                 )
 
             reset_request = copy(config.reset_request)
             reset_request.use_cache = False
-            await self.plan_and_execute(
-                reset_request, cache_trajectories=False
-            )
+            # The standstill check is for the approach back to the reset
+            # start. The full reset now starts from that verified endpoint.
+            token = watchdog_replan_start.set(None) if fresh_plan else None
+            try:
+                await self.plan_and_execute(
+                    reset_request, cache_trajectories=False
+                )
+            finally:
+                if token is not None:
+                    watchdog_replan_start.reset(token)
         finally:
             if len(modified_collisions) > 0:
                 self._moveit.disallow_collision(*zip(*modified_collisions))
@@ -1242,6 +1777,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         if len(cache_kwargs) > 0:
             self.cache_trajectories(cache_kwargs)
 
+    @contained_storage_motion
     async def _return_object_impl(
         self,
         object_id: str,
@@ -1254,6 +1790,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
 
         match self._manipulation_state:
             case ManipulationState.IDLE:
+                if not self._presentation_region_acquired:
+                    self._presentation_region_active.clear()
                 self.log(
                     "Already at IDLE state, skipping return",
                     severity="WARN",
@@ -1329,6 +1867,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
 
             if self._manipulation_state == ManipulationState.IDLE:
                 self._current_manipulation_id = None
+                if self.presentation_region_active:
+                    assert not self._presentation_region_acquired
+                    self._presentation_region_active.clear()
 
             self._validate_manipulation_state()
 
@@ -1430,15 +1971,18 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             )
         mesh_path = mesh_paths[0]
 
-        self._moveit.add_mesh_collision_object(
-            object_id,
-            path=mesh_path,
-            pose_stamped=self._moveit.get_link_pose_stamped(self.attach_link),
-            **self.param("manually_attach.collision_object_kwargs"),
-        )
-        self._moveit.attach_collision_object(
-            object_id, self.attach_link, touch_links=self.touch_links
-        )
+        with self._moveit.planning_scene_write():
+            self._moveit.add_mesh_collision_object(
+                object_id,
+                path=mesh_path,
+                pose_stamped=self._moveit.get_link_pose_stamped(
+                    self.attach_link
+                ),
+                **self.param("manually_attach.collision_object_kwargs"),
+            )
+            self._moveit.attach_collision_object(
+                object_id, self.attach_link, touch_links=self.touch_links
+            )
 
         self._current_manipulation_id = object_id
         self._manipulation_state = ManipulationState.MANUALLY_ATTACHED
@@ -1462,8 +2006,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     f"Unexpected state type ({type(unexpected).__name__}) with value: {unexpected}"
                 )
 
-        self._moveit.detach_collision_object(object_id)
-        self._moveit.remove_collision_object(object_id)
+        with self._moveit.planning_scene_write():
+            self._moveit.detach_collision_object(object_id)
+            self._moveit.remove_collision_object(object_id)
 
         self._current_manipulation_id = None
         self._manipulation_state = ManipulationState.IDLE
@@ -1729,7 +2274,12 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             )
 
     async def _reset_manipulation_impl(
-        self, *, reset_to_idle: bool, cache_trajectories: bool = True
+        self,
+        *,
+        reset_to_idle: bool,
+        cache_trajectories: bool = True,
+        reset_approach: ResetApproach | None = None,
+        reset_sequence: ResetSequence | None = None,
     ):
         self.log("Resetting object manipulation")
 
@@ -1756,11 +2306,19 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     await self._test_object_attached()
                 )
 
-            # TODO: Check if robot is in presentation region
             if self._current_manipulation_id is None:
                 self._manipulation_state = ManipulationState.IDLE
             else:
                 self._manipulation_state = ManipulationState.NEEDS_RESET
+                # The arm's physical location is unknown after process
+                # startup. Conservatively require the presentation safety
+                # gate throughout reset/return until IDLE is reached.
+                self._presentation_region_active.set()
+                self.log(
+                    "Attached object found at startup; treating its position "
+                    "as presentation-region-active until safely returned",
+                    severity="WARN",
+                )
 
         # Reset and return object if attached
         if self._manipulation_state not in (
@@ -1790,6 +2348,15 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             #     #         ) from e
 
             # Unpresent object if needed
+            if (
+                self._presentation_region_acquired
+                and self._manipulation_state
+                in (ManipulationState.FETCHED, ManipulationState.RESETTED)
+            ):
+                await self._leave_presentation_region_impl(
+                    object_id, cache_trajectories=cache_trajectories
+                )
+
             if self._manipulation_state == ManipulationState.PRESENTED:
                 await self._unpresent_object_impl(
                     object_id, cache_trajectories=cache_trajectories
@@ -1800,10 +2367,19 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 ManipulationState.NEEDS_RESET,
                 ManipulationState.PRE_RESET,
             ):
+
+                async def reset_held_object():
+                    if reset_sequence is not None:
+                        await reset_sequence(object_id, cache_trajectories)
+                    else:
+                        await self._reset_object_impl(
+                            object_id,
+                            cache_trajectories=cache_trajectories,
+                            reset_approach=reset_approach,
+                        )
+
                 try:
-                    await self._reset_object_impl(
-                        object_id, cache_trajectories=cache_trajectories
-                    )
+                    await reset_held_object()
                 except PlanningError:
                     goal = self._get_state_goal(
                         ManipulationState.IDLE, object_id=None
@@ -1811,9 +2387,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     await self.plan_and_execute(
                         goal=goal, cache_trajectories=False
                     )
-                    await self._reset_object_impl(
-                        object_id, cache_trajectories=cache_trajectories
-                    )
+                    await reset_held_object()
 
             # Return object
             assert (
@@ -1830,6 +2404,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                     # Almost made it, good enough
                     self._manipulation_state = ManipulationState.IDLE
                     self._current_manipulation_id = None
+                    assert not self._presentation_region_acquired
+                    self._presentation_region_active.clear()
                 else:
                     # "Unreturn" object and move to idle to try and get a better plan
                     await self._fetch_object_impl(
@@ -1845,7 +2421,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                         object_id, cache_trajectories=cache_trajectories
                     )
 
-        if reset_to_idle:
+        if reset_to_idle and not self.param("skip_idle_on_return"):
+            # Respect the global no-extra-IDLE-motion policy during recovery
+            # and finite-task cleanup as well as normal object returns.
             goal = self._get_state_goal(ManipulationState.IDLE, object_id=None)
             await self._plan_and_move_impl(
                 goal=goal, cache_trajectories=cache_trajectories
@@ -1894,7 +2472,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         )
 
     @validate_and_lock
-    async def present_object(self, object_id: str, *, cache_trajectories=True):
+    async def present_object(
+        self, object_id: str, *, cache_trajectories=True, fresh_plan=False
+    ):
         """Move fetched object to presentation pose (FETCHED → PRESENTED).
 
         Acquires exclusive presentation region lock, moves to presentation
@@ -1915,12 +2495,14 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 lock not released.
         """
         await self._present_object_impl(
-            object_id, cache_trajectories=cache_trajectories
+            object_id,
+            cache_trajectories=cache_trajectories,
+            **({"fresh_plan": True} if fresh_plan else {}),
         )
 
     @validate_and_lock
     async def unpresent_object(
-        self, object_id: str, *, cache_trajectories=True
+        self, object_id: str, *, cache_trajectories=True, fresh_plan=False
     ):
         """Return presented object to fetch pose (PRESENTED → NEEDS_RESET).
 
@@ -1940,7 +2522,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
                 lock not released.
         """
         await self._unpresent_object_impl(
-            object_id, cache_trajectories=cache_trajectories
+            object_id,
+            cache_trajectories=cache_trajectories,
+            **({"fresh_plan": True} if fresh_plan else {}),
         )
 
     @validate_and_lock
@@ -1949,6 +2533,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         object_id: str,
         *,
         cache_trajectories: bool = True,
+        fresh_plan: bool = False,
     ):
         """Execute user-defined reset path (NEEDS_RESET/PRE_RESET → RESETTED).
 
@@ -1963,6 +2548,7 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
         Args:
             object_id: Grid object ID to reset.
             cache_trajectories: Cache planned trajectories after reset.
+            fresh_plan: Bypass cached plans and restart at the saved reset start.
 
         Raises:
             StateTransitionError: Not in NEEDS_RESET or PRE_RESET state.
@@ -1970,7 +2556,9 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             ExecutionError: Execution failed.
         """
         await self._reset_object_impl(
-            object_id, cache_trajectories=cache_trajectories
+            object_id,
+            cache_trajectories=cache_trajectories,
+            **({"fresh_plan": True} if fresh_plan else {}),
         )
 
     @validate_and_lock
@@ -2098,7 +2686,12 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
 
     @validate_and_lock
     async def reset_manipulation(
-        self, *, reset_to_idle: bool = False, cache_trajectories: bool = True
+        self,
+        *,
+        reset_to_idle: bool = False,
+        cache_trajectories: bool = True,
+        reset_approach: ResetApproach | None = None,
+        reset_sequence: ResetSequence | None = None,
     ) -> None:
         """Recover manipulation state and optionally move to idle.
 
@@ -2113,6 +2706,8 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             reset_to_idle: Move to idle configuration after returning
                 object (if attached).
             cache_trajectories: Cache planned trajectories during reset.
+            reset_approach: Optional supervised recovery for the approach only.
+            reset_sequence: Optional supervised recovery scope for the reset.
 
         Raises:
             PlanningError: Planning failed even after fallback strategies
@@ -2120,7 +2715,10 @@ class ObjectManipulationInterface(PlanAndExecuteInterface):
             ExecutionError: Execution failed.
         """
         await self._reset_manipulation_impl(
-            reset_to_idle=reset_to_idle, cache_trajectories=cache_trajectories
+            reset_to_idle=reset_to_idle,
+            cache_trajectories=cache_trajectories,
+            reset_approach=reset_approach,
+            reset_sequence=reset_sequence,
         )
 
     # def destroy_interface(self):
